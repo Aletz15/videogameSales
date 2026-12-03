@@ -613,7 +613,7 @@ with tab_pred:
             markers=True,
             title=f"Proyección Futura ({plataforma_pred} | {genero_pred} | {publisher_pred})",
         )
-        fig_futuro.update_traces(line=dict(width=3))
+        fig_futuro.update_xaxes(dtick=1, tickformat="d")
         st.plotly_chart(fig_futuro, use_container_width=True)
 
     st.dataframe(df_futuro, use_container_width=True, hide_index=True)
