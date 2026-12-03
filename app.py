@@ -575,49 +575,6 @@ with tab_pred:
         fig_anio.update_traces(line=dict(width=3))
         st.plotly_chart(fig_anio, use_container_width=True)
 
-        ----------------------------
-        ---------------------------
-        st.divider()
-    st.subheader("🗓️ Proyección a Años Futuros")
-    st.caption(
-        "Proyección año a año para la combinación actual de Plataforma, Género y Distribuidor. "
-        "Nota: los modelos de árboles tienden a estabilizarse en años posteriores al rango histórico del dataset."
-    )
-
-    col_f1, col_f2 = st.columns([1, 2])
-
-    with col_f1:
-        rango_futuro = st.slider(
-            "Rango de años futuros a proyectar",
-            min_value=2025,
-            max_value=2035,
-            value=(2027, 2031),
-            key="rango_futuro_anios",
-        )
-
-    anios_futuros = list(range(rango_futuro[0], rango_futuro[1] + 1))
-    filas_futuras = []
-    for y_fut in anios_futuros:
-        pred_fut = predecir_juego(plataforma_pred, y_fut, genero_pred, publisher_pred, art)
-        filas_futuras.append({
-            "Año": y_fut,
-            "Years_Since_1980": y_fut - 1980,
-            "Ventas Globales Predichas (M)": round(pred_fut["prediccion"], 4),
-        })
-
-    df_futuro = pd.DataFrame(filas_futuras)
-
-    with col_f2:
-        fig_futuro = px.line(
-            df_futuro,
-            x="Año",
-            y="Ventas Globales Predichas (M)",
-            markers=True,
-            title=f"Proyección Futura ({plataforma_pred} | {genero_pred} | {publisher_pred})",
-        )
-        fig_futuro.update_traces(line=dict(width=3))
-        st.plotly_chart(fig_futuro, use_container_width=True)
-
     st.divider()
     st.subheader("🗓️ Proyección a Años Futuros")
     st.caption(
