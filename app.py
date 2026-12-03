@@ -15,8 +15,9 @@ from sklearn.metrics import mean_absolute_error, r2_score
 st.set_page_config(
     page_title="Dashboard de Ventas y Predicción de Videojuegos",
     page_icon="🎮",
-    layout="wide"
+    layout="wide",
 )
+
 
 # --- 1. CARGA Y LIMPIEZA DE DATOS ---
 @st.cache_data
@@ -94,7 +95,7 @@ def entrenar_modelos(df):
     features_fe = [
         "Platform", "Year", "Genre", "Publisher",
         "Publisher_Sales_Mean", "Platform_Popularity",
-        "Genre_Popularity", "Years_Since_1980"
+        "Genre_Popularity", "Years_Since_1980",
     ]
     X_fe = df_fe[features_fe]
     y_fe = df_fe["Global_Sales"]
@@ -126,7 +127,7 @@ def entrenar_modelos(df):
 
     importancia_df = pd.DataFrame({
         "Variable": features_fe,
-        "Importancia": gb_fe.feature_importances_
+        "Importancia": gb_fe.feature_importances_,
     }).sort_values(by="Importancia", ascending=True)
 
     return {
@@ -183,7 +184,7 @@ st.sidebar.header("Filtros")
 
 buscar_nombre = st.sidebar.text_input(
     "Buscar juego por nombre",
-    placeholder="Ej: Mario, GTA, Zelda..."
+    placeholder="Ej: Mario, GTA, Zelda...",
 )
 
 min_anio = int(df["Year"].min())
@@ -192,32 +193,32 @@ rango_anios = st.sidebar.slider(
     "Rango de años",
     min_value=min_anio,
     max_value=max_anio,
-    value=(min_anio, max_anio)
+    value=(min_anio, max_anio),
 )
 
 todas_plataformas = sorted(df["Platform"].unique().tolist())
 plataformas_sel = st.sidebar.multiselect(
     "Plataforma(s)",
     options=todas_plataformas,
-    default=todas_plataformas
+    default=todas_plataformas,
 )
 
 todos_generos = sorted(df["Genre"].unique().tolist())
 generos_sel = st.sidebar.multiselect(
     "Género(s)",
     options=todos_generos,
-    default=todos_generos
+    default=todos_generos,
 )
 
 todos_publishers = sorted(df["Publisher"].unique().tolist())
 publishers_sel = st.sidebar.multiselect(
     "Publisher(s) (opcional)",
     options=todos_publishers,
-    default=[]
+    default=[],
 )
 
 metricas_disponibles = {
-    "Ventas Globales (Global_Sales)": "Global_Sales"
+    "Ventas Globales (Global_Sales)": "Global_Sales",
 }
 for col_reg in ["NA_Sales", "EU_Sales", "JP_Sales", "Other_Sales"]:
     if col_reg in df.columns:
@@ -226,7 +227,7 @@ for col_reg in ["NA_Sales", "EU_Sales", "JP_Sales", "Other_Sales"]:
 metrica_label = st.sidebar.selectbox(
     "Métrica principal para gráficas",
     options=list(metricas_disponibles.keys()),
-    index=0
+    index=0,
 )
 metrica_col = metricas_disponibles[metrica_label]
 
@@ -276,7 +277,7 @@ tab_graficas, tab_mapa, tab_tabla, tab_pred, tab_modelos = st.tabs([
     "🗺️ Mapa por Región",
     "📋 Tabla y Exportación",
     "🔮 Simulador y Predicción",
-    "🤖 Modelos y Feature Importance"
+    "🤖 Modelos y Feature Importance",
 ])
 
 # ==============================================================================
@@ -295,7 +296,7 @@ with tab_graficas:
                 nbins=35,
                 log_x=True,
                 title=f"Distribución de {metrica_label} (Escala Logarítmica)",
-                labels={metrica_col: f"{metrica_label} (Millones)"}
+                labels={metrica_col: f"{metrica_label} (Millones)"},
             )
             st.plotly_chart(fig_hist, use_container_width=True)
 
@@ -313,8 +314,8 @@ with tab_graficas:
                 orientation="h",
                 text_auto=".2f",
                 color=metrica_col,
-                color_continuous_scale="Teal",
-                title=f"Promedio de {metrica_label} por Género"
+                color_continuous_scale="teal",
+                title=f"Promedio de {metrica_label} por Género",
             )
             st.plotly_chart(fig_gen, use_container_width=True)
 
@@ -339,8 +340,8 @@ with tab_graficas:
                 orientation="h",
                 text_auto=".2f",
                 color=metrica_col,
-                color_continuous_scale="Magma",
-                title=f"Top 10 Plataformas por Promedio de {metrica_label}"
+                color_continuous_scale="magma",
+                title=f"Top 10 Plataformas por Promedio de {metrica_label}",
             )
             st.plotly_chart(fig_plat, use_container_width=True)
 
@@ -363,8 +364,8 @@ with tab_graficas:
                 orientation="h",
                 text_auto=".2f",
                 color=metrica_col,
-                color_continuous_scale="Plasma",
-                title=f"Top 10 Publishers por Promedio de {metrica_label}"
+                color_continuous_scale="plasma",
+                title=f"Top 10 Publishers por Promedio de {metrica_label}",
             )
             st.plotly_chart(fig_pub, use_container_width=True)
 
@@ -372,7 +373,7 @@ with tab_graficas:
             df_filtrado.groupby("Year")
             .agg(
                 Promedio_Metrica=(metrica_col, "mean"),
-                Volumen_Lanzamientos=(metrica_col, "count")
+                Volumen_Lanzamientos=(metrica_col, "count"),
             )
             .reset_index()
             .sort_values(by="Year")
@@ -385,9 +386,9 @@ with tab_graficas:
                 y=temporal_data["Promedio_Metrica"],
                 name=f"Promedio {metrica_label} (M)",
                 mode="lines+markers",
-                line=dict(color="#1f77b4", width=2)
+                line=dict(color="#1f77b4", width=2),
             ),
-            secondary_y=False
+            secondary_y=False,
         )
         fig_temp.add_trace(
             go.Scatter(
@@ -395,9 +396,9 @@ with tab_graficas:
                 y=temporal_data["Volumen_Lanzamientos"],
                 name="Cantidad de Lanzamientos",
                 mode="lines+markers",
-                line=dict(color="#ff7f0e", dash="dash")
+                line=dict(color="#ff7f0e", dash="dash"),
             ),
-            secondary_y=True
+            secondary_y=True,
         )
         fig_temp.update_layout(title_text=f"Evolución Temporal: Promedio de {metrica_label} vs. Lanzamientos")
         fig_temp.update_xaxes(title_text="Año")
@@ -415,7 +416,6 @@ with tab_mapa:
     cols_reg = [c for c in ["NA_Sales", "EU_Sales", "JP_Sales", "Other_Sales"] if c in df_filtrado.columns]
 
     if cols_reg:
-        # Mapeo representativo de países por región de ventas de videojuegos
         region_paises = [
             {"Region": "NA_Sales", "Región": "Norteamérica", "iso_alpha": "USA", "País": "Estados Unidos", "Ventas (M)": float(df_filtrado["NA_Sales"].sum())},
             {"Region": "NA_Sales", "Región": "Norteamérica", "iso_alpha": "CAN", "País": "Canadá", "Ventas (M)": float(df_filtrado["NA_Sales"].sum())},
@@ -431,8 +431,8 @@ with tab_mapa:
             color="Ventas (M)",
             hover_name="País",
             hover_data={"Región": True, "Ventas (M)": ":.2f", "iso_alpha": False},
-            color_continuous_scale="Blues",
-            title="Ventas Acumuladas por Región (Millones de copias)"
+            color_continuous_scale="blues",
+            title="Ventas Acumuladas por Región (Millones de copias)",
         )
         st.plotly_chart(fig_mapa, use_container_width=True)
 
@@ -459,7 +459,7 @@ with tab_mapa:
             x="Platform",
             y="Global_Sales",
             text_auto=".2f",
-            title="Ventas Globales Acumuladas por Plataforma (Top 12)"
+            title="Ventas Globales Acumuladas por Plataforma (Top 12)",
         )
         st.plotly_chart(fig_reg_alt, use_container_width=True)
 
@@ -475,7 +475,7 @@ with tab_tabla:
         label="⬇️ Descargar datos filtrados (CSV)",
         data=csv_export,
         file_name="videojuegos_filtrados.csv",
-        mime="text/csv"
+        mime="text/csv",
     )
 
     st.dataframe(df_filtrado, use_container_width=True, hide_index=True)
@@ -534,26 +534,26 @@ with tab_pred:
             "Plataforma (`Platform`)",
             todas_plataformas,
             index=todas_plataformas.index(st.session_state.sel_plat) if st.session_state.sel_plat in todas_plataformas else 0,
-            key="pred_plat"
+            key="pred_plat",
         )
         genero_pred = st.selectbox(
             "Género (`Genre`)",
             todos_generos,
             index=todos_generos.index(st.session_state.sel_gen) if st.session_state.sel_gen in todos_generos else 0,
-            key="pred_gen"
+            key="pred_gen",
         )
         publisher_pred = st.selectbox(
             "Distribuidor (`Publisher`)",
             todos_publishers,
             index=todos_publishers.index(st.session_state.sel_pub) if st.session_state.sel_pub in todos_publishers else 0,
-            key="pred_pub"
+            key="pred_pub",
         )
         anio_pred = st.slider(
             "Año de lanzamiento (`Year`)",
             min_value=1980,
             max_value=2026,
             value=st.session_state.sel_anio,
-            key="pred_anio"
+            key="pred_anio",
         )
 
     res = predecir_juego(plataforma_pred, anio_pred, genero_pred, publisher_pred, art)
@@ -563,7 +563,7 @@ with tab_pred:
         st.metric(
             label="Ventas Globales Estimadas (`Global_Sales`)",
             value=f"{res['prediccion']:.3f} Millones de unidades",
-            delta=f"{res['prediccion'] - art['global_mean']:+.3f} M vs promedio global ({art['global_mean']:.2f} M)"
+            delta=f"{res['prediccion'] - art['global_mean']:+.3f} M vs promedio global ({art['global_mean']:.2f} M)",
         )
 
         f1, f2 = st.columns(2)
@@ -583,7 +583,7 @@ with tab_pred:
             st.dataframe(
                 coincidencias.sort_values(by="Global_Sales", ascending=False).head(5),
                 use_container_width=True,
-                hide_index=True
+                hide_index=True,
             )
 
     st.divider()
@@ -597,7 +597,7 @@ with tab_pred:
         df_comp_plat = pd.DataFrame([
             {
                 "Plataforma": p,
-                "Ventas Predichas (M)": predecir_juego(p, anio_pred, genero_pred, publisher_pred, art)["prediccion"]
+                "Ventas Predichas (M)": predecir_juego(p, anio_pred, genero_pred, publisher_pred, art)["prediccion"],
             }
             for p in plats_comp
         ])
@@ -607,8 +607,8 @@ with tab_pred:
             y="Ventas Predichas (M)",
             text_auto=".3f",
             color="Ventas Predichas (M)",
-            color_continuous_scale="Viridis",
-            title=f"Variación por Plataforma ({anio_pred}, {genero_pred}, {publisher_pred})"
+            color_continuous_scale="viridis",
+            title=f"Variación por Plataforma ({anio_pred}, {genero_pred}, {publisher_pred})",
         )
         st.plotly_chart(fig_plat, use_container_width=True)
 
@@ -617,7 +617,7 @@ with tab_pred:
         df_comp_anio = pd.DataFrame([
             {
                 "Año": y_val,
-                "Ventas Predichas (M)": predecir_juego(plataforma_pred, y_val, genero_pred, publisher_pred, art)["prediccion"]
+                "Ventas Predichas (M)": predecir_juego(plataforma_pred, y_val, genero_pred, publisher_pred, art)["prediccion"],
             }
             for y_val in anios_comp
         ])
@@ -626,7 +626,7 @@ with tab_pred:
             x="Año",
             y="Ventas Predichas (M)",
             markers=True,
-            title=f"Variación por Año ({plataforma_pred}, {genero_pred}, {publisher_pred})"
+            title=f"Variación por Año ({plataforma_pred}, {genero_pred}, {publisher_pred})",
         )
         fig_anio.update_traces(line=dict(width=3))
         st.plotly_chart(fig_anio, use_container_width=True)
@@ -647,7 +647,7 @@ with tab_modelos:
             y="R² (Mayor es mejor)",
             title="Coeficiente de Determinación (R²)",
             text_auto=".4f",
-            color="Modelo"
+            color="Modelo",
         )
         st.plotly_chart(fig_r2, use_container_width=True)
 
@@ -658,7 +658,7 @@ with tab_modelos:
             y="MAE (Menor es mejor)",
             title="Error Absoluto Medio (MAE en Millones)",
             text_auto=".4f",
-            color="Modelo"
+            color="Modelo",
         )
         st.plotly_chart(fig_mae, use_container_width=True)
 
@@ -667,7 +667,7 @@ with tab_modelos:
     imp_df = art["importancia_df"].copy()
     imp_df["Porcentaje"] = (imp_df["Importancia"] * 100).map("{:.2f}%".format)
 
-fig_imp = px.bar(
+    fig_imp = px.bar(
         imp_df,
         x="Importancia",
         y="Variable",
@@ -675,7 +675,7 @@ fig_imp = px.bar(
         text="Porcentaje",
         color="Importancia",
         color_continuous_scale="mako",
-        title="Peso Predictivo de cada Variable"
+        title="Peso Predictivo de cada Variable",
     )
     fig_imp.update_traces(textposition="outside")
     fig_imp.update_layout(xaxis_range=[0, imp_df["Importancia"].max() + 0.06])
