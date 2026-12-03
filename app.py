@@ -5,15 +5,12 @@ import numpy as np
 import plotly.express as px
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import OrdinalEncoder
-from sklearn.tree import DecisionTreeRegressor
-from sklearn.ensemble import RandomForestRegressor, GradientBoostingRegressor
-from sklearn.metrics import mean_absolute_error, r2_score
+from sklearn.ensemble import GradientBoostingRegressor
 
 # --- CONFIGURACIÓN DE LA PÁGINA ---
 st.set_page_config(
-    page_title="Dashboard de Ventas y Predicción de Videojuegos",
+    page_title="Dashboard de Ventas de Videojuegos",
     page_icon="🎮",
     layout="wide",
 )
@@ -51,37 +48,9 @@ def cargar_datos():
     return df.reset_index(drop=True)
 
 
-# --- 2. ENTRENAMIENTO DE MODELOS Y FEATURE ENGINEERING ---
+# --- 2. MODELO DE PREDICCIÓN (GRADIENT BOOSTING + FEATURE ENGINEERING) ---
 @st.cache_resource
-def entrenar_modelos(df):
-    X_base = df[["Platform", "Year", "Genre", "Publisher"]]
-    y_base = df["Global_Sales"]
-
-    encoder_base = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)
-    X_base_enc = encoder_base.fit_transform(X_base)
-
-    X_train, X_test, y_train, y_test = train_test_split(
-        X_base_enc, y_base, test_size=0.2, random_state=42
-    )
-
-    modelos_base = {
-        "Decision Tree": DecisionTreeRegressor(max_depth=10, random_state=42),
-        "Random Forest": RandomForestRegressor(n_estimators=100, max_depth=12, random_state=42, n_jobs=-1),
-        "Gradient Boosting": GradientBoostingRegressor(n_estimators=100, max_depth=6, random_state=42),
-    }
-
-    resultados_base = []
-    for nombre, modelo in modelos_base.items():
-        modelo.fit(X_train, y_train)
-        preds = modelo.predict(X_test)
-        resultados_base.append({
-            "Modelo": nombre,
-            "MAE (Menor es mejor)": mean_absolute_error(y_test, preds),
-            "R² (Mayor es mejor)": r2_score(y_test, preds),
-        })
-    df_resultados_base = pd.DataFrame(resultados_base)
-
-    # Feature Engineering
+def entrenar_modelo_prediccion(df):
     df_fe = df.copy()
     publisher_mean = df_fe.groupby("Publisher")["Global_Sales"].mean().to_dict()
     platform_freq = df_fe["Platform"].value_counts().to_dict()
@@ -106,29 +75,8 @@ def entrenar_modelos(df):
         X_fe[["Platform", "Genre", "Publisher"]]
     )
 
-    X_train_fe, X_test_fe, y_train_fe, y_test_fe = train_test_split(
-        X_fe_enc, y_fe, test_size=0.2, random_state=42
-    )
-
     gb_fe = GradientBoostingRegressor(n_estimators=100, max_depth=6, random_state=42)
-    gb_fe.fit(X_train_fe, y_train_fe)
-    pred_fe = gb_fe.predict(X_test_fe)
-
-    metricas_fe = {
-        "mae": mean_absolute_error(y_test_fe, pred_fe),
-        "r2": r2_score(y_test_fe, pred_fe),
-        "mae_orig": df_resultados_base.loc[
-            df_resultados_base["Modelo"] == "Gradient Boosting", "MAE (Menor es mejor)"
-        ].values[0],
-        "r2_orig": df_resultados_base.loc[
-            df_resultados_base["Modelo"] == "Gradient Boosting", "R² (Mayor es mejor)"
-        ].values[0],
-    }
-
-    importancia_df = pd.DataFrame({
-        "Variable": features_fe,
-        "Importancia": gb_fe.feature_importances_,
-    }).sort_values(by="Importancia", ascending=True)
+    gb_fe.fit(X_fe_enc, y_fe)
 
     return {
         "gb_fe": gb_fe,
@@ -137,9 +85,6 @@ def entrenar_modelos(df):
         "platform_freq": platform_freq,
         "genre_freq": genre_freq,
         "global_mean": float(df["Global_Sales"].mean()),
-        "df_resultados_base": df_resultados_base,
-        "metricas_fe": metricas_fe,
-        "importancia_df": importancia_df,
     }
 
 
@@ -177,7 +122,7 @@ def predecir_juego(plataforma, anio, genero, publisher, art):
 
 # --- EJECUCIÓN PRINCIPAL ---
 df = cargar_datos()
-art = entrenar_modelos(df)
+art = entrenar_modelo_prediccion(df)
 
 # --- SIDEBAR: FILTROS ---
 st.sidebar.header("Filtros")
@@ -272,16 +217,15 @@ else:
     k4.metric("Ventas JP (M)", "N/D")
 
 # --- PESTAÑAS ---
-tab_graficas, tab_mapa, tab_tabla, tab_pred, tab_modelos = st.tabs([
+tab_graficas, tab_mapa, tab_tabla, tab_pred = st.tabs([
     "📊 Gráficas",
     "🗺️ Mapa por Región",
     "📋 Tabla y Exportación",
     "🔮 Simulador y Predicción",
-    "🤖 Modelos y Feature Importance",
 ])
 
 # ==============================================================================
-# PESTAÑA 1: GRÁFICAS (EDA)
+# PESTAÑA 1: GRÁFICAS
 # ==============================================================================
 with tab_graficas:
     if df_filtrado.empty:
@@ -443,7 +387,7 @@ with tab_mapa:
         st.dataframe(df_reg_resumen, use_container_width=True, hide_index=True)
     else:
         st.info(
-            "El archivo `vgsales_gameSales2_clean.csv` cargado contiene `Global_Sales` "
+            "El archivo cargado contiene `Global_Sales` "
             f"(total filtrado: **{total_global:,.2f} M**), pero no incluye las columnas "
             "`NA_Sales`, `EU_Sales`, `JP_Sales` ni `Other_Sales`."
         )
@@ -482,11 +426,11 @@ with tab_tabla:
 
 
 # ==============================================================================
-# PESTAÑA 4: SIMULADOR Y PREDICCIÓN (GRADIENT BOOSTING + FE)
+# PESTAÑA 4: SIMULADOR Y PREDICCIÓN
 # ==============================================================================
 with tab_pred:
     st.subheader("Simulador de Ventas Globales (`Global_Sales`)")
-    st.write("Prueba el modelo **Gradient Boosting con Feature Engineering** con tus propios parámetros o con los casos de uso.")
+    st.write("Prueba la predicción con tus propios parámetros o con los casos de uso.")
 
     col_b1, col_b2, col_b3, col_b4 = st.columns(4)
 
@@ -630,53 +574,3 @@ with tab_pred:
         )
         fig_anio.update_traces(line=dict(width=3))
         st.plotly_chart(fig_anio, use_container_width=True)
-
-
-# ==============================================================================
-# PESTAÑA 5: MODELOS E IMPORTANCIA DE VARIABLES
-# ==============================================================================
-with tab_modelos:
-    st.subheader("Comparativa de Modelos Base")
-    st.dataframe(art["df_resultados_base"], use_container_width=True, hide_index=True)
-
-    col_m1, col_m2 = st.columns(2)
-    with col_m1:
-        fig_r2 = px.bar(
-            art["df_resultados_base"],
-            x="Modelo",
-            y="R² (Mayor es mejor)",
-            title="Coeficiente de Determinación (R²)",
-            text_auto=".4f",
-            color="Modelo",
-        )
-        st.plotly_chart(fig_r2, use_container_width=True)
-
-    with col_m2:
-        fig_mae = px.bar(
-            art["df_resultados_base"],
-            x="Modelo",
-            y="MAE (Menor es mejor)",
-            title="Error Absoluto Medio (MAE en Millones)",
-            text_auto=".4f",
-            color="Modelo",
-        )
-        st.plotly_chart(fig_mae, use_container_width=True)
-
-    st.divider()
-    st.subheader("Importancia Relativa de Variables (Gradient Boosting con FE)")
-    imp_df = art["importancia_df"].copy()
-    imp_df["Porcentaje"] = (imp_df["Importancia"] * 100).map("{:.2f}%".format)
-
-    fig_imp = px.bar(
-        imp_df,
-        x="Importancia",
-        y="Variable",
-        orientation="h",
-        text="Porcentaje",
-        color="Importancia",
-        color_continuous_scale="mako",
-        title="Peso Predictivo de cada Variable",
-    )
-    fig_imp.update_traces(textposition="outside")
-    fig_imp.update_layout(xaxis_range=[0, imp_df["Importancia"].max() + 0.06])
-    st.plotly_chart(fig_imp, use_container_width=True)
