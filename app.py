@@ -667,14 +667,14 @@ with tab_modelos:
     imp_df = art["importancia_df"].copy()
     imp_df["Porcentaje"] = (imp_df["Importancia"] * 100).map("{:.2f}%".format)
 
-    fig_imp = px.bar(
+fig_imp = px.bar(
         imp_df,
         x="Importancia",
         y="Variable",
         orientation="h",
         text="Porcentaje",
         color="Importancia",
-        color_continuous_scale="Mako",
+        color_continuous_scale="mako",
         title="Peso Predictivo de cada Variable"
     )
     fig_imp.update_traces(textposition="outside")
