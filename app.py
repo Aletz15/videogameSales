@@ -462,7 +462,7 @@ with tab_mod:
 with tab_sim:
     st.subheader("Simulador de ventas globales (`Global_Sales`)")
     st.write("Elige un perfil de juego. El modelo estima sus ventas **típicas** y un rango probable, "
-             "y lo compara con juegos reales parecidos.")
+             "y lo compara con juegos parecidos de tu dataset.")
 
     ci, co = st.columns([1, 1.5])
     with ci:
@@ -492,13 +492,13 @@ with tab_sim:
                        "sobre todo en el promedio general.")
 
         nivel, sub = juegos_similares(df, plat, gen, pub, anio)
-        st.markdown(f"**Juegos reales parecidos** ({nivel}): {len(sub)} juegos")
+        st.markdown(f"**Juegos parecidos en tu dataset** ({nivel}): {len(sub)} juegos")
         if len(sub):
             q = sub["Global_Sales"].quantile([0.25, 0.5, 0.75])
-            st.write(f"Mediana real: **{q[0.5]:.2f} M** · Rango típico (percentil 25–75): {q[0.25]:.2f} – {q[0.75]:.2f} M")
+            st.write(f"Mediana en el dataset: **{q[0.5]:.2f} M** · Rango típico (percentil 25–75): {q[0.25]:.2f} – {q[0.75]:.2f} M")
             st.dataframe(tabla_juegos(sub), hide_index=True)
         else:
-            st.info("No hay juegos reales con esta combinación en el dataset.")
+            st.info("No hay juegos con esta combinación en el dataset.")
 
     st.divider()
     st.subheader("📈 Escenarios What-If (solo combinaciones posibles)")
@@ -534,49 +534,61 @@ with tab_sim:
 # PESTAÑA: CASOS DE USO
 # =============================================================================
 with tab_casos:
-    st.subheader("Tres casos de uso basados en datos reales")
+    st.subheader("Tres casos de uso del modelo")
+    st.info(
+        "**La idea:** imagina que le preguntas a un amigo que sabe mucho de videojuegos: "
+        "*'¿cuánto crees que venda un juego de este tipo?'* Tu amigo no conoce ese juego en particular; solo recuerda "
+        "cómo les fue a juegos parecidos y te dice un número típico y un rango. Ese amigo es el modelo, y "
+        "**todo lo que sabe viene de tu dataset limpio**. Cada caso es una forma distinta de probarlo."
+    )
 
     # ---------------- CASO 1 ----------------
     with st.container(border=True):
-        st.markdown("### Caso 1 · Planeación de un lanzamiento realista")
+        st.markdown("### Caso 1 · Le pregunto al modelo y reviso si tiene sentido")
         pl1 = CASO_1["plataforma"] if CASO_1["plataforma"] in todas_plataformas else todas_plataformas[0]
         ge1 = CASO_1["genero"] if CASO_1["genero"] in todos_generos else todos_generos[0]
         pu1 = CASO_1["publisher"] if CASO_1["publisher"] in publishers_por_frecuencia else publishers_por_frecuencia[0]
         an1 = CASO_1["anio"]
-        st.markdown(f"**Escenario:** {pu1} planea un juego de **{ge1}** para **{pl1}** en **{an1}**. "
-                    "¿Qué ventas debería esperar como punto de partida?")
-        st.markdown("**Qué se busca:** que la estimación sea *razonable frente a juegos reales parecidos* y entender "
-                    "que es un nivel típico con un rango, no una promesa.")
+        st.markdown(f"**La pregunta:** una empresa ({pu1}) quiere lanzar un juego de **{ge1}** para **{pl1}** "
+                    f"en **{an1}**. ¿Cuánto debería esperar vender?")
+        st.markdown("**Qué hace la app:** el modelo da su estimación y su rango. Luego busca en tu dataset los juegos "
+                    "parecidos y calcula cuánto vendieron.")
+        st.markdown("**Qué buscas:** ver si lo que dice el modelo se parece a lo que pasó con juegos parecidos de tu "
+                    "dataset. Es como confirmar que tu amigo no dice cosas locas.")
         r = predecir_juego(art, pl1, an1, ge1, pu1)
         nivel, sub = juegos_similares(df, pl1, ge1, pu1, an1)
         c1a, c1b, c1c = st.columns(3)
-        c1a.metric("Estimación (mediana)", f"{r['me']:.2f} M")
-        c1b.metric("Rango probable 80 %", f"{r['lo']:.2f} – {r['hi']:.2f} M")
+        c1a.metric("Estimación del modelo", f"{r['me']:.2f} M")
+        c1b.metric("Rango probable (80 %)", f"{r['lo']:.2f} – {r['hi']:.2f} M")
         if len(sub):
             med_real = float(sub["Global_Sales"].median())
-            c1c.metric("Mediana de juegos reales parecidos", f"{med_real:.2f} M", help=f"{len(sub)} juegos ({nivel})")
+            c1c.metric("Mediana de juegos parecidos en tu dataset", f"{med_real:.2f} M",
+                       help=f"{len(sub)} juegos ({nivel})")
             dentro = r["lo"] <= med_real <= r["hi"]
-            st.markdown(f"**Cómo explicarlo:** el modelo estima {r['me']:.2f} M y los juegos reales parecidos "
-                        f"({len(sub)}, {nivel}) tienen una mediana de {med_real:.2f} M, "
-                        f"{'dentro' if dentro else 'fuera'} del rango probable. "
-                        "Esa coincidencia (o diferencia) es lo que se comenta: el modelo resume lo que históricamente "
-                        "ha vendido ese perfil.")
             st.dataframe(tabla_juegos(sub, 6), hide_index=True)
+            st.markdown("**Lo que dices en la presentación:**")
+            st.markdown(f"> El modelo estima unos **{r['me']:.2f} millones**. Cuando miramos los {len(sub)} juegos "
+                        f"parecidos de nuestro dataset, la mediana fue **{med_real:.2f} millones**, que "
+                        f"{'cae dentro' if dentro else 'queda fuera'} del rango del modelo "
+                        f"({r['lo']:.2f} a {r['hi']:.2f}). "
+                        f"{'Por eso la estimación es razonable.' if dentro else 'Eso nos dice que este perfil es difícil de estimar.'}")
         else:
-            st.info("No hay juegos reales parecidos en el dataset para comparar.")
+            st.info("No hay juegos parecidos en tu dataset para comparar.")
 
     # ---------------- CASO 2 ----------------
     with st.container(border=True):
-        st.markdown("### Caso 2 · ¿En qué plataforma conviene lanzarlo? (análisis de sensibilidad)")
+        st.markdown("### Caso 2 · Cambio una sola cosa y veo qué pasa")
         an2 = CASO_2["anio"]
         ge2 = CASO_2["genero"] if CASO_2["genero"] in todos_generos else todos_generos[0]
         pu2 = CASO_2["publisher"] if CASO_2["publisher"] in publishers_por_frecuencia else publishers_por_frecuencia[0]
         activas2 = set(plataformas_activas(art, an2))
         plats2 = [p for p in CASO_2["plataformas"] if p in todas_plataformas and p in activas2]
-        st.markdown(f"**Escenario:** {pu2} tiene un juego de **{ge2}** para **{an2}** y duda entre plataformas que "
-                    "realmente estaban activas ese año.")
-        st.markdown("**Qué se busca:** cambiar **una sola variable** (la plataforma) y mantener las demás para ver "
-                    "cuánto pesa. No prueba causalidad: muestra lo que el modelo aprendió de los datos.")
+        st.markdown(f"**La pregunta:** {pu2} tiene un juego de **{ge2}** para **{an2}**. "
+                    "¿Le conviene sacarlo en una plataforma o en otra?")
+        st.markdown("**Qué hace la app:** le hace la misma pregunta al modelo varias veces. El juego es idéntico "
+                    "(mismo género, publisher y año) y **lo único que cambia es la plataforma**.")
+        st.markdown("**Qué buscas:** saber cuánto influye la plataforma por sí sola. Es como comparar el mismo carro "
+                    "en varias ciudades, cambiando solo la ciudad.")
         if plats2:
             lo2, me2, hi2 = predecir_lote(art, pd.DataFrame({"Platform": plats2, "Year": an2, "Genre": ge2, "Publisher": pu2}))
             filas = []
@@ -585,67 +597,79 @@ with tab_casos:
                 vp = v[v["Publisher"] == pu2]
                 filas.append({
                     "Plataforma": p, "Estimación (M)": round(b, 2), "Rango 80 % (M)": f"{a:.2f} – {c:.2f}",
-                    f"Juegos reales de {pu2} (n)": len(vp),
-                    f"Mediana real de {pu2} (M)": round(vp["Global_Sales"].median(), 2) if len(vp) else None,
-                    "Juegos reales del género, cualquier publisher (n)": len(v),
-                    "Mediana real del género (M)": round(v["Global_Sales"].median(), 2) if len(v) else None,
+                    f"Juegos de {pu2} en el dataset (n)": len(vp),
+                    f"Mediana de {pu2} en el dataset (M)": round(vp["Global_Sales"].median(), 2) if len(vp) else None,
+                    "Juegos del género, cualquier publisher (n)": len(v),
+                    "Mediana del género en el dataset (M)": round(v["Global_Sales"].median(), 2) if len(v) else None,
                 })
             fig = go.Figure(go.Bar(x=plats2, y=me2, text=[f"{v:.2f}" for v in me2], textposition="outside",
                                    error_y=dict(type="data", symmetric=False, array=hi2 - me2, arrayminus=me2 - lo2)))
             fig.update_layout(title=f"Estimación por plataforma ({ge2}, {pu2}, {an2})", yaxis_title="Ventas típicas (M)")
             st.plotly_chart(fig)
+            st.caption("La barra es la estimación; la línea vertical es el rango probable (80 %).")
             st.dataframe(pd.DataFrame(filas), hide_index=True)
             mejor = plats2[int(np.argmax(me2))]
-            st.markdown(f"**Cómo explicarlo:** con el resto igual, el modelo asocia más ventas típicas a **{mejor}**. "
-                        "La tabla permite contrastar con juegos reales de esas plataformas (±1 año). "
-                        "Los rangos se traslapan mucho: la plataforma ayuda, pero no decide el éxito por sí sola.")
+            st.markdown("**Lo que dices en la presentación:**")
+            st.markdown(f"> Con todo lo demás igual, el modelo espera más ventas en **{mejor}**. Pero los rangos se "
+                        "empalman mucho, así que la plataforma ayuda pero no decide el éxito por sí sola. "
+                        "Esto muestra lo que el modelo aprendió de los datos, no que cambiar de plataforma *cause* más ventas.")
         else:
             st.info("Ninguna de las plataformas del caso estaba activa en ese año en tus datos. "
                     "Edita `CASO_2` al inicio de app.py.")
 
     # ---------------- CASO 3 ----------------
     with st.container(border=True):
-        st.markdown("### Caso 3 · Validación a ciegas con juegos reales que el modelo nunca vio")
-        st.markdown("**Escenario:** se comparan la estimación y la venta real de juegos del 20 % reservado para prueba.")
-        st.markdown("**Qué se busca:** medir honestamente el desempeño: cuántos reales caen en el rango y dónde falla "
-                    "(los grandes éxitos).")
+        st.markdown("### Caso 3 · Examen sorpresa para el modelo")
+        st.markdown("**La pregunta:** ¿qué tan bien le va al modelo con juegos que **nunca ha visto**?")
+        st.markdown(f"**Por qué existe:** al entrenar el modelo se apartó el 20 % de tu dataset "
+                    f"({M['n_test']:,} juegos) y no se le mostró. Es como estudiar con el 80 % de las preguntas y "
+                    "hacer el examen con el otro 20 %: así sabes si aprendió de verdad o si se memorizó las respuestas.")
+        st.markdown("**Qué hace la app:** compara lo que el modelo dijo contra lo que cada juego vendió en tu dataset, "
+                    "y marca si la venta quedó dentro del rango.")
+        st.markdown("**Qué buscas:** ser honesto sobre cuándo sirve el modelo y cuándo no.")
         test = art["test"]
 
         def tabla_ciega(t):
             out = t[["Name", "Platform", "Year", "Genre", "Publisher", "Real", "Pred", "Lo", "Hi"]].copy()
             out["¿Dentro del rango?"] = np.where((out["Real"] >= out["Lo"]) & (out["Real"] <= out["Hi"]), "Sí", "No")
             out["Rango 80 % (M)"] = out["Lo"].round(2).astype(str) + " – " + out["Hi"].round(2).astype(str)
-            out = out.rename(columns={"Real": "Real (M)", "Pred": "Estimado (M)"})
-            out[["Real (M)", "Estimado (M)"]] = out[["Real (M)", "Estimado (M)"]].round(2)
+            out = out.rename(columns={"Real": "Venta en el dataset (M)", "Pred": "Estimado por el modelo (M)"})
+            out[["Venta en el dataset (M)", "Estimado por el modelo (M)"]] = \
+                out[["Venta en el dataset (M)", "Estimado por el modelo (M)"]].round(2)
             return out.drop(columns=["Lo", "Hi"])
 
         muestra = test.sample(5, random_state=7)
-        st.markdown("**3A. Cinco juegos al azar del conjunto de prueba**")
+        st.markdown("**3A. Cinco juegos al azar del examen** (para ver cómo le va normalmente)")
         st.dataframe(tabla_ciega(muestra), hide_index=True)
         st.caption(f"Error medio en estos 5: {mean_absolute_error(muestra['Real'], muestra['Pred']):.2f} M.")
 
         top = test.nlargest(5, "Real")
-        st.markdown("**3B. Los 5 mayores éxitos del conjunto de prueba**")
+        st.markdown("**3B. Los 5 juegos más vendidos del examen** (aquí el modelo suele fallar)")
         st.dataframe(tabla_ciega(top), hide_index=True)
         subestima = float((top["Real"] / top["Pred"].clip(lower=0.01)).median())
-        st.caption(f"En estos éxitos la venta real fue en mediana {subestima:.0f} veces la estimada: "
-                   "el modelo no anticipa blockbusters, y es una limitación a mencionar.")
+        st.caption(f"En estos éxitos la venta fue, en mediana, {subestima:.0f} veces lo que estimó el modelo. "
+                   "Los éxitos gigantes no se pueden anticipar solo con plataforma, año, género y publisher.")
 
         gta = df[df["Name"].astype(str).str.contains("Grand Theft Auto V", case=False, na=False)]
         if len(gta):
             lo_g, me_g, hi_g = predecir_lote(art, gta[["Platform", "Year", "Genre", "Publisher"]])
             tg = pd.DataFrame({
                 "Juego": gta["Name"].values, "Plataforma": gta["Platform"].values,
-                "Real (M)": gta["Global_Sales"].round(2).values, "Estimado (M)": np.round(me_g, 2),
+                "Venta en el dataset (M)": gta["Global_Sales"].round(2).values,
+                "Estimado por el modelo (M)": np.round(me_g, 2),
                 "Rango 80 % (M)": [f"{a:.2f} – {b:.2f}" for a, b in zip(lo_g, hi_g)],
-                "Conjunto": np.where(gta.index.isin(list(art["idx_test"])), "Prueba (no visto)", "Entrenamiento (visto)"),
+                "¿Estaba en el examen?": np.where(gta.index.isin(list(art["idx_test"])), "Sí (no lo había visto)", "No (lo vio al entrenar)"),
             })
             st.markdown("**3C. ¿Y Grand Theft Auto V?**")
             st.dataframe(tg, hide_index=True)
-            st.caption("Aun si el juego estuvo en el entrenamiento, el modelo (limitado a propósito para no memorizar) "
-                       "no llega a cifras de éxito extremo. Por eso GTA V NO sirve como prueba de 'qué tan bien predice': "
-                       "es un caso atípico.")
+            st.caption("GTA V es un caso extremo: aunque el modelo lo haya visto al entrenar, no llega a cifras de "
+                       "ese tamaño. Por eso no sirve como prueba de 'qué tan bien predice'.")
 
-        st.markdown(f"**Cómo explicarlo:** en los {M['n_test']:,} juegos de prueba, el rango acertó "
-                    f"{M['cobertura'] * 100:.0f} % de las veces y el error medio fue {M['mae_modelo']:.2f} M "
-                    f"(baseline: {M['mae_base']:.2f} M). Funciona para ubicar el nivel típico, no para anticipar éxitos.")
+        st.markdown("**Lo que dices en la presentación:**")
+        st.markdown(f"> En juegos que el modelo nunca vio, el rango acertó **{M['cobertura'] * 100:.0f} %** de las veces "
+                    f"y el error medio fue de **{M['mae_modelo']:.2f} millones** (el baseline de siempre decir la "
+                    f"mediana tuvo {M['mae_base']:.2f}). Sirve para ubicar el nivel típico de un juego, pero se queda "
+                    "muy corto con los grandes éxitos. Esa es una limitación que reconozco.")
+
+    st.success("**Frase que une todo tu proyecto:** mi modelo no adivina el éxito de un juego, "
+               "estima cuánto suelen vender los juegos con ese perfil en el dataset.")
