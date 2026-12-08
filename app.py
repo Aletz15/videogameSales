@@ -42,6 +42,8 @@ NOMBRES_VARS = {
 # Casos de uso (editables). Si algún valor no existe en tus datos, la app lo avisa.
 CASO_1 = dict(plataforma="PS3", anio=2010, genero="Sports", publisher="Electronic Arts")
 CASO_2 = dict(anio=2011, genero="Action", publisher="Ubisoft", plataformas=["X360", "PS3", "Wii", "PC", "DS"])
+CASO_3 = dict(anio=2012, publisher="Activision")
+MIN_JUEGOS_COMBINACION = 10   # solo se estiman combinaciones plataforma + género con al menos estos juegos en el dataset
 
 
 # =============================================================================
@@ -593,40 +595,37 @@ with tab_casos:
 
     # ---------------- CASO 3 ----------------
     else:
-        st.markdown("### Caso 3 · Examen sorpresa para el modelo")
-        st.markdown(f"**Pregunta:** ¿qué tan bien le va al modelo con juegos que **nunca ha visto** "
-                    f"(el 20 % del dataset, {M['n_test']:,} juegos, que se apartó al entrenar)?")
-        test = art["test"]
-
-        def tabla_ciega(t):
-            out = t[["Name", "Platform", "Year", "Genre", "Publisher", "Real", "Pred", "Lo", "Hi"]].copy()
-            out["¿Dentro del rango?"] = np.where((out["Real"] >= out["Lo"]) & (out["Real"] <= out["Hi"]), "Sí", "No")
-            out["Rango 80 % (M)"] = out["Lo"].round(2).astype(str) + " – " + out["Hi"].round(2).astype(str)
-            out = out.rename(columns={"Real": "Venta en el dataset (M)", "Pred": "Estimado por el modelo (M)"})
-            out[["Venta en el dataset (M)", "Estimado por el modelo (M)"]] = \
-                out[["Venta en el dataset (M)", "Estimado por el modelo (M)"]].round(2)
-            return out.drop(columns=["Lo", "Hi"])
-
-        muestra = test.sample(5, random_state=7)
-        st.markdown("**3A. Cinco juegos al azar**")
-        st.dataframe(tabla_ciega(muestra), hide_index=True)
-        st.caption(f"Error medio en estos 5: {mean_absolute_error(muestra['Real'], muestra['Pred']):.2f} M.")
-
-        top = test.nlargest(5, "Real")
-        st.markdown("**3B. Los 5 juegos más vendidos**")
-        st.dataframe(tabla_ciega(top), hide_index=True)
-        subestima = float((top["Real"] / top["Pred"].clip(lower=0.01)).median())
-        st.caption(f"En estos éxitos la venta fue, en mediana, {subestima:.0f} veces lo que estimó el modelo.")
-
-        gta = df[df["Name"].astype(str).str.contains("Grand Theft Auto V", case=False, na=False)]
-        if len(gta):
-            lo_g, me_g, hi_g = predecir_lote(art, gta[["Platform", "Year", "Genre", "Publisher"]])
-            tg = pd.DataFrame({
-                "Juego": gta["Name"].values, "Plataforma": gta["Platform"].values,
-                "Venta en el dataset (M)": gta["Global_Sales"].round(2).values,
-                "Estimado por el modelo (M)": np.round(me_g, 2),
-                "Rango 80 % (M)": [f"{a:.2f} – {b:.2f}" for a, b in zip(lo_g, hi_g)],
-                "¿Estaba en el examen?": np.where(gta.index.isin(list(art["idx_test"])), "Sí (no lo había visto)", "No (lo vio al entrenar)"),
+        an3 = CASO_3["anio"]
+        pu3 = CASO_3["publisher"] if CASO_3["publisher"] in publishers_por_frecuencia else publishers_por_frecuencia[0]
+        st.markdown("### Caso 3 · ¿Qué combinación de plataforma y género conviene más?")
+        st.markdown(f"**Pregunta:** {pu3} lanzará un juego nuevo en **{an3}** y puede elegir la plataforma y el "
+                    "género. ¿Qué combinación le conviene más?")
+        conteo_pg = df.groupby(["Platform", "Genre"]).size()
+        mediana_pg = df.groupby(["Platform", "Genre"])["Global_Sales"].median()
+        combos = [(p, g) for p in plataformas_activas(art, an3) for g in todos_generos
+                  if conteo_pg.get((p, g), 0) >= MIN_JUEGOS_COMBINACION]
+        if combos:
+            grid = pd.DataFrame(combos, columns=["Platform", "Genre"])
+            grid["Year"], grid["Publisher"] = an3, pu3
+            lo3, me3, hi3 = predecir_lote(art, grid)
+            grid["Estimación (M)"], grid["Lo"], grid["Hi"] = me3, lo3, hi3
+            heat = grid.pivot(index="Platform", columns="Genre", values="Estimación (M)")
+            fig = px.imshow(heat, text_auto=".2f", aspect="auto", color_continuous_scale="Blues",
+                            title=f"Ventas típicas estimadas para {pu3} en {an3} (M)",
+                            labels=dict(x="Género", y="Plataforma", color="Millones"))
+            st.plotly_chart(fig)
+            st.caption(f"Los cuadros vacíos son combinaciones con menos de {MIN_JUEGOS_COMBINACION} juegos en el "
+                       "dataset: no se estiman porque habría muy poca información.")
+            top = grid.sort_values("Estimación (M)", ascending=False).head(5)
+            tabla = pd.DataFrame({
+                "Plataforma": top["Platform"].values,
+                "Género": top["Genre"].values,
+                "Estimación (M)": top["Estimación (M)"].round(2).values,
+                "Rango 80 % (M)": [f"{a:.2f} – {b:.2f}" for a, b in zip(top["Lo"], top["Hi"])],
+                "Juegos en el dataset (plataforma + género)": [int(conteo_pg[(p, g)]) for p, g in zip(top["Platform"], top["Genre"])],
+                "Mediana en el dataset (M)": [round(float(mediana_pg[(p, g)]), 2) for p, g in zip(top["Platform"], top["Genre"])],
             })
-            st.markdown("**3C. Grand Theft Auto V**")
-            st.dataframe(tg, hide_index=True)
+            st.markdown("**Las 5 mejores combinaciones según el modelo**")
+            st.dataframe(tabla, hide_index=True)
+        else:
+            st.info("No hay plataformas activas con suficientes juegos en ese año. Edita `CASO_3` al inicio de app.py.")
