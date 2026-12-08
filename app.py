@@ -1,619 +1,651 @@
+# =============================================================================
+# Dashboard de Ventas de Videojuegos + Modelo de predicción de Global_Sales
+# =============================================================================
+# Qué hace el modelo (en una frase):
+#   Estima las ventas globales TÍPICAS (mediana, en millones de copias) de un
+#   juego a partir de su Plataforma, Año, Género y Publisher, y da un RANGO
+#   probable (80 %). No adivina el éxito de un juego específico.
+# =============================================================================
 import os
-import streamlit as st
-import pandas as pd
+
 import numpy as np
+import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+import streamlit as st
 from plotly.subplots import make_subplots
-from sklearn.preprocessing import OrdinalEncoder
 from sklearn.ensemble import GradientBoostingRegressor
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import mean_absolute_error
+from sklearn.model_selection import KFold, train_test_split
 
-# --- CONFIGURACIÓN DE LA PÁGINA ---
-st.set_page_config(
-    page_title="Dashboard de Ventas de Videojuegos",
-    page_icon="🎮",
-    layout="wide",
-)
+st.set_page_config(page_title="Dashboard de Ventas de Videojuegos", page_icon="🎮", layout="wide")
+
+# --- CONSTANTES --------------------------------------------------------------
+COLUMNAS_BASE = ["Platform", "Year", "Genre", "Publisher", "Global_Sales"]
+REGIONES = {"NA_Sales": "Norteamérica", "EU_Sales": "Europa", "JP_Sales": "Japón", "Other_Sales": "Otras regiones"}
+SEMILLA = 42
+SUAVIZADO = 10          # fuerza del suavizado del promedio por publisher
+MIN_JUEGOS_PLATAFORMA = 30
+
+NOMBRES_VARS = {
+    "Year": "Año de lanzamiento",
+    "Platform_Code": "Plataforma",
+    "Genre_Code": "Género",
+    "Publisher_Enc": "Historial de ventas del publisher",
+    "Publisher_Games": "Experiencia del publisher (nº de juegos)",
+    "Platform_Games": "Tamaño de la plataforma (nº de juegos)",
+    "Genre_Games": "Tamaño del género (nº de juegos)",
+    "Platform_Age": "Edad de la plataforma al lanzar el juego",
+}
+
+# Casos de uso (editables). Si algún valor no existe en tus datos, la app lo avisa.
+CASO_1 = dict(plataforma="PS3", anio=2010, genero="Sports", publisher="Electronic Arts")
+CASO_2 = dict(anio=2011, genero="Action", publisher="Ubisoft", plataformas=["X360", "PS3", "Wii", "PC", "DS"])
 
 
-# --- 1. CARGA Y LIMPIEZA DE DATOS ---
+# =============================================================================
+# 1. CARGA Y LIMPIEZA
+# =============================================================================
 @st.cache_data
 def cargar_datos():
-    candidatos_locales = [
-        "vgsales_gameSales2_clean.csv",
-        "gamesSales2_azure_clean.csv",
-        "videojuegos_limpio.csv",
-    ]
+    candidatos = ["vgsales_gameSales2_clean.csv", "gamesSales2_azure_clean.csv", "videojuegos_limpio.csv"]
     url_github = "https://raw.githubusercontent.com/Aletz15/videogameSales/main/vgsales_gameSales2_clean.csv"
 
-    df = None
-    for ruta in candidatos_locales:
+    df, fuente = None, None
+    for ruta in candidatos:
         if os.path.exists(ruta):
-            df = pd.read_csv(ruta)
+            df, fuente = pd.read_csv(ruta), ruta
             break
-
     if df is None:
-        df = pd.read_csv(url_github)
+        df, fuente = pd.read_csv(url_github), "GitHub: vgsales_gameSales2_clean.csv"
 
-    if "Year" in df.columns:
-        df = df.dropna(subset=["Year"]).copy()
-        df["Year"] = df["Year"].astype(int)
-    if "Publisher" in df.columns:
-        df["Publisher"] = df["Publisher"].fillna("Unknown")
+    faltantes = [c for c in COLUMNAS_BASE if c not in df.columns]
+    if faltantes:
+        raise ValueError(f"Al archivo '{fuente}' le faltan las columnas: {faltantes}")
+
+    df = df.drop_duplicates()
+    df["Year"] = pd.to_numeric(df["Year"], errors="coerce")
+    df = df.dropna(subset=["Year"])
+    df["Year"] = df["Year"].astype(int)
+    df["Publisher"] = df["Publisher"].fillna("Unknown")
+    df["Global_Sales"] = pd.to_numeric(df["Global_Sales"], errors="coerce")
+    df = df[df["Global_Sales"] > 0].reset_index(drop=True)
     if "Name" not in df.columns:
-        df["Name"] = [f"Juego #{i+1}" for i in range(len(df))]
-    if "Global_Sales" in df.columns:
-        df = df[df["Global_Sales"] > 0].copy()
-
-    return df.reset_index(drop=True)
+        df["Name"] = [f"Juego #{i + 1}" for i in range(len(df))]
+    return df, fuente
 
 
-# --- 2. MODELO DE PREDICCIÓN (GRADIENT BOOSTING + FEATURE ENGINEERING) ---
-@st.cache_resource
-def entrenar_modelo_prediccion(df):
-    df_fe = df.copy()
-    publisher_mean = df_fe.groupby("Publisher")["Global_Sales"].mean().to_dict()
-    platform_freq = df_fe["Platform"].value_counts().to_dict()
-    genre_freq = df_fe["Genre"].value_counts().to_dict()
+# =============================================================================
+# 2. MODELO
+#    - Se separa 80 % entrenamiento / 20 % prueba ANTES de crear variables.
+#    - El historial del publisher se calcula solo con datos de entrenamiento
+#      (validación cruzada interna + suavizado) para evitar fuga de información.
+#    - Tres modelos Gradient Boosting de cuantiles: 10 %, 50 % (mediana) y 90 %.
+# =============================================================================
+def _suavizar(objetivo, grupos, m=SUAVIZADO):
+    """Promedio por grupo 'jalado' hacia el promedio global (útil con pocos juegos)."""
+    g = objetivo.mean()
+    s = objetivo.groupby(grupos).agg(["sum", "count"])
+    return ((s["sum"] + g * m) / (s["count"] + m)).to_dict(), g
 
-    df_fe["Publisher_Sales_Mean"] = df_fe["Publisher"].map(publisher_mean)
-    df_fe["Platform_Popularity"] = df_fe["Platform"].map(platform_freq)
-    df_fe["Genre_Popularity"] = df_fe["Genre"].map(genre_freq)
-    df_fe["Years_Since_1980"] = df_fe["Year"] - 1980
 
-    features_fe = [
-        "Platform", "Year", "Genre", "Publisher",
-        "Publisher_Sales_Mean", "Platform_Popularity",
-        "Genre_Popularity", "Years_Since_1980",
+def _construir_X(d, maps, pub_enc):
+    X = pd.DataFrame(index=d.index)
+    X["Year"] = d["Year"].astype(float)
+    X["Platform_Code"] = d["Platform"].map(maps["plat_code"]).fillna(-1)
+    X["Genre_Code"] = d["Genre"].map(maps["gen_code"]).fillna(-1)
+    X["Publisher_Enc"] = pub_enc
+    X["Publisher_Games"] = d["Publisher"].map(maps["pub_n"]).fillna(0)
+    X["Platform_Games"] = d["Platform"].map(maps["plat_n"]).fillna(0)
+    X["Genre_Games"] = d["Genre"].map(maps["gen_n"]).fillna(0)
+    X["Platform_Age"] = (d["Year"] - d["Platform"].map(maps["plat_first"])).fillna(0)
+    return X
+
+
+def _intervalo(art, X):
+    lo = np.expm1(art["modelos"][0.1].predict(X))
+    me = np.expm1(art["modelos"][0.5].predict(X))
+    hi = np.expm1(art["modelos"][0.9].predict(X))
+    lo, me, hi = (np.clip(v, 0, None) for v in (lo, me, hi))
+    return np.minimum(lo, me), me, np.maximum(hi, me)
+
+
+@st.cache_resource(show_spinner="Entrenando el modelo (solo la primera vez)...")
+def entrenar_modelo():
+    d, _ = cargar_datos()
+    y = d["Global_Sales"]
+
+    idx_tr, idx_te = train_test_split(d.index, test_size=0.2, random_state=SEMILLA)
+    tr, te = d.loc[idx_tr], d.loc[idx_te]
+    y_tr, y_te = y.loc[idx_tr], y.loc[idx_te]
+    ylog_tr = np.log1p(y_tr)
+
+    maps = {
+        "plat_code": {p: i for i, p in enumerate(sorted(tr["Platform"].unique()))},
+        "gen_code": {p: i for i, p in enumerate(sorted(tr["Genre"].unique()))},
+        "pub_n": tr["Publisher"].value_counts().to_dict(),
+        "plat_n": tr["Platform"].value_counts().to_dict(),
+        "gen_n": tr["Genre"].value_counts().to_dict(),
+        # percentil 2 y no el mínimo: hay años atípicos en algunas plataformas
+        "plat_first": tr.groupby("Platform")["Year"].quantile(0.02).to_dict(),
+    }
+    pub_map, g = _suavizar(ylog_tr, tr["Publisher"])
+    maps["pub_enc"], maps["global_log"] = pub_map, g
+
+    # Historial del publisher para las filas de entrenamiento (validación cruzada interna)
+    oof = np.zeros(len(tr))
+    for a, b in KFold(5, shuffle=True, random_state=SEMILLA).split(np.arange(len(tr))):
+        m_, g_ = _suavizar(ylog_tr.iloc[a], tr["Publisher"].iloc[a])
+        oof[b] = tr["Publisher"].iloc[b].map(m_).fillna(g_).values
+
+    X_tr = _construir_X(tr, maps, oof)
+    X_te = _construir_X(te, maps, te["Publisher"].map(pub_map).fillna(g).values)
+
+    def gb(alpha):
+        return GradientBoostingRegressor(
+            loss="quantile", alpha=alpha, n_estimators=200, learning_rate=0.05,
+            max_depth=3, min_samples_leaf=20, subsample=0.8, random_state=SEMILLA,
+        )
+
+    modelos = {q: gb(q).fit(X_tr, ylog_tr) for q in (0.1, 0.5, 0.9)}
+    art = {"modelos": modelos, "maps": maps}
+
+    lo, me, hi = _intervalo(art, X_te)
+    mediana_train = float(y_tr.median())
+    base = np.full(len(y_te), mediana_train)
+    art["metricas"] = {
+        "mae_modelo": mean_absolute_error(y_te, me),
+        "mae_base": mean_absolute_error(y_te, base),
+        "spearman": float(pd.Series(me, index=y_te.index).corr(y_te, method="spearman")),
+        "cobertura": float(np.mean((y_te >= lo) & (y_te <= hi))),
+        "mediana_train": mediana_train,
+        "n_train": len(tr), "n_test": len(te),
+    }
+    art["test"] = te.assign(Real=y_te, Pred=me, Lo=lo, Hi=hi)
+    art["idx_test"] = set(idx_te)
+
+    imp = permutation_importance(
+        modelos[0.5], X_te, np.log1p(y_te), scoring="neg_mean_absolute_error",
+        n_repeats=5, random_state=SEMILLA,
+    )
+    vals = np.clip(imp.importances_mean, 0, None)
+    pct = vals / vals.sum() * 100 if vals.sum() > 0 else vals
+    art["importancia"] = (
+        pd.DataFrame({"Variable": [NOMBRES_VARS[c] for c in X_te.columns], "Peso relativo (%)": pct})
+        .sort_values("Peso relativo (%)", ascending=True)
+    )
+
+    # Años en los que cada plataforma realmente tiene juegos (percentil 1 a 99)
+    q = d.groupby("Platform")["Year"].quantile([0.01, 0.99]).unstack()
+    art["rango_plat"] = {p: (int(np.floor(r[0.01])), int(np.ceil(r[0.99]))) for p, r in q.iterrows()}
+    art["plat_total"] = d["Platform"].value_counts().to_dict()
+    return art
+
+
+def predecir_lote(art, d):
+    d = d.reset_index(drop=True)
+    pub_e = d["Publisher"].map(art["maps"]["pub_enc"]).fillna(art["maps"]["global_log"]).values
+    return _intervalo(art, _construir_X(d, art["maps"], pub_e))
+
+
+def predecir_juego(art, plataforma, anio, genero, publisher):
+    d = pd.DataFrame({"Platform": [plataforma], "Year": [anio], "Genre": [genero], "Publisher": [publisher]})
+    lo, me, hi = predecir_lote(art, d)
+    return {"lo": float(lo[0]), "me": float(me[0]), "hi": float(hi[0]),
+            "pub_n": art["maps"]["pub_n"].get(publisher, 0)}
+
+
+# =============================================================================
+# 3. UTILIDADES
+# =============================================================================
+def juegos_similares(df, plat, gen, pub, anio):
+    """Busca juegos reales parecidos, relajando criterios hasta tener al menos 5."""
+    base = df[(df["Platform"] == plat) & (df["Genre"] == gen)]
+    cerca = base["Year"].between(anio - 2, anio + 2)
+    niveles = [
+        ("misma plataforma + género + publisher, ±2 años", base[(base["Publisher"] == pub) & cerca]),
+        ("misma plataforma + género + publisher, todos los años", base[base["Publisher"] == pub]),
+        ("misma plataforma + género, ±2 años", base[cerca]),
+        ("misma plataforma + género, todos los años", base),
     ]
-    X_fe = df_fe[features_fe]
-    y_fe = df_fe["Global_Sales"]
+    for nombre, sub in niveles:
+        if len(sub) >= 5:
+            return nombre, sub
+    return niveles[-1]
 
-    encoder_fe = OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)
-    X_fe_enc = X_fe.copy()
-    X_fe_enc[["Platform", "Genre", "Publisher"]] = encoder_fe.fit_transform(
-        X_fe[["Platform", "Genre", "Publisher"]]
+
+def plataformas_activas(art, anio):
+    return sorted(
+        p for p, (a, b) in art["rango_plat"].items()
+        if a <= anio <= b and art["plat_total"].get(p, 0) >= MIN_JUEGOS_PLATAFORMA
     )
 
-    gb_fe = GradientBoostingRegressor(n_estimators=100, max_depth=6, random_state=42)
-    gb_fe.fit(X_fe_enc, y_fe)
 
-    return {
-        "gb_fe": gb_fe,
-        "encoder_fe": encoder_fe,
-        "publisher_mean": publisher_mean,
-        "platform_freq": platform_freq,
-        "genre_freq": genre_freq,
-        "global_mean": float(df["Global_Sales"].mean()),
-    }
+def indice(lista, deseado):
+    return lista.index(deseado) if deseado in lista else 0
 
 
-def predecir_juego(plataforma, anio, genero, publisher, art):
-    pub_sales = art["publisher_mean"].get(publisher, art["global_mean"])
-    plat_pop = art["platform_freq"].get(plataforma, 1)
-    gen_pop = art["genre_freq"].get(genero, 1)
-    years_since = anio - 1980
-
-    nuevo_juego = pd.DataFrame({
-        "Platform": [plataforma],
-        "Year": [anio],
-        "Genre": [genero],
-        "Publisher": [publisher],
-        "Publisher_Sales_Mean": [pub_sales],
-        "Platform_Popularity": [plat_pop],
-        "Genre_Popularity": [gen_pop],
-        "Years_Since_1980": [years_since],
-    })
-
-    nuevo_enc = nuevo_juego.copy()
-    nuevo_enc[["Platform", "Genre", "Publisher"]] = art["encoder_fe"].transform(
-        nuevo_juego[["Platform", "Genre", "Publisher"]]
-    )
-    prediccion = float(art["gb_fe"].predict(nuevo_enc)[0])
-
-    return {
-        "prediccion": max(0.0, prediccion),
-        "pub_sales": pub_sales,
-        "plat_pop": plat_pop,
-        "gen_pop": gen_pop,
-        "years_since": years_since,
-    }
+def tabla_juegos(sub, n=8):
+    cols = [c for c in ["Name", "Platform", "Year", "Genre", "Publisher", "Global_Sales"] if c in sub.columns]
+    return sub.sort_values("Global_Sales", ascending=False)[cols].head(n)
 
 
-# --- EJECUCIÓN PRINCIPAL ---
-df = cargar_datos()
-art = entrenar_modelo_prediccion(df)
+# =============================================================================
+# 4. EJECUCIÓN PRINCIPAL
+# =============================================================================
+try:
+    df, FUENTE = cargar_datos()
+except Exception as e:  # noqa: BLE001
+    st.error(f"No se pudieron cargar los datos: {e}")
+    st.stop()
 
-# --- SIDEBAR: FILTROS ---
-st.sidebar.header("Filtros")
-
-buscar_nombre = st.sidebar.text_input(
-    "Buscar juego por nombre",
-    placeholder="Ej: Mario, GTA, Zelda...",
-)
-
-min_anio = int(df["Year"].min())
-max_anio = int(df["Year"].max())
-rango_anios = st.sidebar.slider(
-    "Rango de años",
-    min_value=min_anio,
-    max_value=max_anio,
-    value=(min_anio, max_anio),
-)
+art = entrenar_modelo()
+M = art["metricas"]
 
 todas_plataformas = sorted(df["Platform"].unique().tolist())
-plataformas_sel = st.sidebar.multiselect(
-    "Plataforma(s)",
-    options=todas_plataformas,
-    default=todas_plataformas,
-)
-
 todos_generos = sorted(df["Genre"].unique().tolist())
-generos_sel = st.sidebar.multiselect(
-    "Género(s)",
-    options=todos_generos,
-    default=todos_generos,
-)
+publishers_por_frecuencia = df["Publisher"].value_counts().index.tolist()
+y_min, y_max = int(df["Year"].min()), int(df["Year"].max())
 
-todos_publishers = sorted(df["Publisher"].unique().tolist())
-publishers_sel = st.sidebar.multiselect(
-    "Publisher(s) (opcional)",
-    options=todos_publishers,
-    default=[],
-)
+# --- SIDEBAR -----------------------------------------------------------------
+st.sidebar.header("Filtros")
+st.sidebar.caption("Los filtros afectan a las pestañas de análisis. El modelo siempre usa todos los datos.")
+buscar_nombre = st.sidebar.text_input("Buscar juego por nombre", placeholder="Ej: Mario, Zelda, Call of Duty...")
+rango_anios = st.sidebar.slider("Rango de años", min_value=y_min, max_value=y_max, value=(y_min, y_max))
+plataformas_sel = st.sidebar.multiselect("Plataforma(s)", options=todas_plataformas, default=todas_plataformas)
+generos_sel = st.sidebar.multiselect("Género(s)", options=todos_generos, default=todos_generos)
+publishers_sel = st.sidebar.multiselect("Publisher(s) (opcional)", options=sorted(df["Publisher"].unique()), default=[])
 
-metricas_disponibles = {
-    "Ventas Globales (Global_Sales)": "Global_Sales",
-}
-for col_reg in ["NA_Sales", "EU_Sales", "JP_Sales", "Other_Sales"]:
-    if col_reg in df.columns:
-        metricas_disponibles[col_reg] = col_reg
-
-metrica_label = st.sidebar.selectbox(
-    "Métrica principal para gráficas",
-    options=list(metricas_disponibles.keys()),
-    index=0,
-)
+metricas_disponibles = {"Ventas Globales (Global_Sales)": "Global_Sales"}
+for col, nombre in REGIONES.items():
+    if col in df.columns:
+        metricas_disponibles[f"Ventas {nombre} ({col})"] = col
+metrica_label = st.sidebar.selectbox("Métrica para las gráficas", list(metricas_disponibles.keys()), index=0)
 metrica_col = metricas_disponibles[metrica_label]
+min_juegos = st.sidebar.slider("Mín. de juegos para rankings", 5, 100, 30, step=5,
+                               help="Evita que una plataforma o publisher con 2 juegos exitosos aparezca como 'el mejor'.")
+st.sidebar.caption(f"Datos: {FUENTE}")
 
-# Aplicar filtros al DataFrame
-df_filtrado = df[
-    (df["Year"] >= rango_anios[0]) &
-    (df["Year"] <= rango_anios[1])
-].copy()
-
+df_f = df[(df["Year"] >= rango_anios[0]) & (df["Year"] <= rango_anios[1])]
 if plataformas_sel:
-    df_filtrado = df_filtrado[df_filtrado["Platform"].isin(plataformas_sel)]
+    df_f = df_f[df_f["Platform"].isin(plataformas_sel)]
 if generos_sel:
-    df_filtrado = df_filtrado[df_filtrado["Genre"].isin(generos_sel)]
+    df_f = df_f[df_f["Genre"].isin(generos_sel)]
 if publishers_sel:
-    df_filtrado = df_filtrado[df_filtrado["Publisher"].isin(publishers_sel)]
+    df_f = df_f[df_f["Publisher"].isin(publishers_sel)]
 if buscar_nombre.strip():
-    df_filtrado = df_filtrado[
-        df_filtrado["Name"].astype(str).str.contains(buscar_nombre.strip(), case=False, na=False)
-    ]
+    df_f = df_f[df_f["Name"].astype(str).str.contains(buscar_nombre.strip(), case=False, na=False, regex=False)]
 
-# --- ENCABEZADO Y KPIs SUPERIORES ---
+# --- ENCABEZADO --------------------------------------------------------------
 st.title("🎮 Dashboard de Ventas de Videojuegos")
-st.caption("Ventas expresadas en millones de copias vendidas.")
+st.caption("Ventas en millones de copias. Cada fila del dataset es un juego en una plataforma "
+           "(el mismo título en PS3 y en X360 son dos filas).")
 
 k1, k2, k3, k4 = st.columns(4)
-total_global = df_filtrado["Global_Sales"].sum() if not df_filtrado.empty else 0.0
-k1.metric("Ventas Globales (M)", f"{total_global:,.2f}")
+k1.metric("Juegos", f"{len(df_f):,}")
+k2.metric("Ventas globales (M)", f"{df_f['Global_Sales'].sum():,.1f}")
+k3.metric("Venta promedio por juego (M)", f"{df_f['Global_Sales'].mean():.2f}" if len(df_f) else "N/D")
+k4.metric("Venta mediana por juego (M)", f"{df_f['Global_Sales'].median():.2f}" if len(df_f) else "N/D",
+          help="La mediana es el juego 'típico'. Es mucho menor que el promedio porque unos pocos éxitos enormes lo inflan.")
 
-if "NA_Sales" in df_filtrado.columns:
-    k2.metric("Ventas NA (M)", f"{df_filtrado['NA_Sales'].sum():,.2f}")
-else:
-    k2.metric("Ventas NA (M)", "N/D")
-
-if "EU_Sales" in df_filtrado.columns:
-    k3.metric("Ventas EU (M)", f"{df_filtrado['EU_Sales'].sum():,.2f}")
-else:
-    k3.metric("Ventas EU (M)", "N/D")
-
-if "JP_Sales" in df_filtrado.columns:
-    k4.metric("Ventas JP (M)", f"{df_filtrado['JP_Sales'].sum():,.2f}")
-else:
-    k4.metric("Ventas JP (M)", "N/D")
-
-# --- PESTAÑAS ---
-tab_graficas, tab_mapa, tab_tabla, tab_pred = st.tabs([
-    "📊 Gráficas",
-    "🗺️ Mapa por Región",
-    "📋 Tabla y Exportación",
-    "🔮 Simulador y Predicción",
+tab_graf, tab_reg, tab_tabla, tab_mod, tab_sim, tab_casos = st.tabs([
+    "📊 Gráficas", "🌍 Regiones", "📋 Tabla y exportación",
+    "🧠 Modelo y factores", "🔮 Simulador", "✅ Casos de uso",
 ])
 
-# ==============================================================================
-# PESTAÑA 1: GRÁFICAS
-# ==============================================================================
-with tab_graficas:
-    if df_filtrado.empty:
-        st.warning("No hay registros que coincidan con los filtros seleccionados.")
+# =============================================================================
+# PESTAÑA: GRÁFICAS
+# =============================================================================
+with tab_graf:
+    if df_f.empty:
+        st.warning("No hay registros con los filtros seleccionados.")
     else:
-        col_g1, col_g2 = st.columns(2)
+        d_pos = df_f[df_f[metrica_col] > 0]
+        c1, c2 = st.columns(2)
+        with c1:
+            fig = px.histogram(d_pos, x=metrica_col, nbins=35, log_x=True,
+                               title=f"Distribución de {metrica_label} (escala logarítmica)",
+                               labels={metrica_col: "Millones de copias (escala log)"})
+            st.plotly_chart(fig)
+            st.caption("La mayoría de los juegos vende poco y unos pocos venden muchísimo. "
+                       "Por eso se usa escala logarítmica y por eso el promedio engaña.")
+        with c2:
+            gen_agg = (df_f.groupby("Genre")[metrica_col].mean().reset_index().sort_values(metrica_col))
+            fig = px.bar(gen_agg, x=metrica_col, y="Genre", orientation="h", text_auto=".2f",
+                         color=metrica_col, color_continuous_scale="teal",
+                         title="Promedio por género (M)")
+            st.plotly_chart(fig)
 
-        with col_g1:
-            fig_hist = px.histogram(
-                df_filtrado,
-                x=metrica_col,
-                nbins=35,
-                log_x=True,
-                title=f"Distribución de {metrica_label} (Escala Logarítmica)",
-                labels={metrica_col: f"{metrica_label} (Millones)"},
-            )
-            st.plotly_chart(fig_hist, use_container_width=True)
+        c3, c4 = st.columns(2)
+        for col_ui, campo, escala, titulo in [(c3, "Platform", "magma", "plataformas"), (c4, "Publisher", "plasma", "publishers")]:
+            with col_ui:
+                conteo = df_f[campo].value_counts()
+                validos = conteo[conteo >= min_juegos].index
+                base = df_f[df_f[campo].isin(validos)]
+                if len(validos) == 0:
+                    base = df_f
+                    st.caption(f"Ningún {campo} llega a {min_juegos} juegos con estos filtros; se muestran todos.")
+                agg = (base.groupby(campo)[metrica_col].mean().reset_index()
+                       .sort_values(metrica_col, ascending=False).head(10).sort_values(metrica_col))
+                fig = px.bar(agg, x=metrica_col, y=campo, orientation="h", text_auto=".2f",
+                             color=metrica_col, color_continuous_scale=escala,
+                             title=f"Top 10 {titulo} por promedio (mín. {min_juegos} juegos)")
+                st.plotly_chart(fig)
 
-        with col_g2:
-            genre_agg = (
-                df_filtrado.groupby("Genre")[metrica_col]
-                .mean()
-                .reset_index()
-                .sort_values(by=metrica_col, ascending=True)
-            )
-            fig_gen = px.bar(
-                genre_agg,
-                x=metrica_col,
-                y="Genre",
-                orientation="h",
-                text_auto=".2f",
-                color=metrica_col,
-                color_continuous_scale="teal",
-                title=f"Promedio de {metrica_label} por Género",
-            )
-            st.plotly_chart(fig_gen, use_container_width=True)
+        anual = (df_f.groupby("Year").agg(Total=(metrica_col, "sum"), Promedio=(metrica_col, "mean"),
+                                           Lanzamientos=(metrica_col, "count")).reset_index().sort_values("Year"))
+        c5, c6 = st.columns(2)
+        with c5:
+            fig = px.bar(anual, x="Year", y="Total", title="Ventas TOTALES por año de lanzamiento (M)",
+                         labels={"Total": "Millones de copias", "Year": "Año"})
+            st.plotly_chart(fig)
+            st.caption("Esta gráfica responde '¿qué año acumuló más ventas?'. "
+                       "Es descriptiva: muestra lo que pasó, no predice nada.")
+        with c6:
+            fig = make_subplots(specs=[[{"secondary_y": True}]])
+            fig.add_trace(go.Scatter(x=anual["Year"], y=anual["Promedio"], name="Promedio por juego (M)",
+                                     mode="lines+markers"), secondary_y=False)
+            fig.add_trace(go.Scatter(x=anual["Year"], y=anual["Lanzamientos"], name="Nº de lanzamientos",
+                                     mode="lines+markers", line=dict(dash="dash")), secondary_y=True)
+            fig.update_layout(title_text="Promedio por juego vs. cantidad de lanzamientos")
+            fig.update_yaxes(title_text="Promedio (M)", secondary_y=False)
+            fig.update_yaxes(title_text="Lanzamientos", secondary_y=True)
+            st.plotly_chart(fig)
+            st.caption("Años con pocos lanzamientos pueden tener promedios muy altos o bajos solo por azar.")
 
-        col_g3, col_g4 = st.columns(2)
-
-        with col_g3:
-            plat_counts = df_filtrado["Platform"].value_counts()
-            plats_valid = plat_counts[plat_counts >= 30].index
-            df_p = df_filtrado[df_filtrado["Platform"].isin(plats_valid)] if len(plats_valid) > 0 else df_filtrado
-            plat_agg = (
-                df_p.groupby("Platform")[metrica_col]
-                .mean()
-                .reset_index()
-                .sort_values(by=metrica_col, ascending=False)
-                .head(10)
-                .sort_values(by=metrica_col, ascending=True)
-            )
-            fig_plat = px.bar(
-                plat_agg,
-                x=metrica_col,
-                y="Platform",
-                orientation="h",
-                text_auto=".2f",
-                color=metrica_col,
-                color_continuous_scale="magma",
-                title=f"Top 10 Plataformas por Promedio de {metrica_label}",
-            )
-            st.plotly_chart(fig_plat, use_container_width=True)
-
-        with col_g4:
-            pub_counts = df_filtrado["Publisher"].value_counts()
-            pubs_valid = pub_counts[pub_counts >= 30].index
-            df_pub = df_filtrado[df_filtrado["Publisher"].isin(pubs_valid)] if len(pubs_valid) > 0 else df_filtrado
-            pub_agg = (
-                df_pub.groupby("Publisher")[metrica_col]
-                .mean()
-                .reset_index()
-                .sort_values(by=metrica_col, ascending=False)
-                .head(10)
-                .sort_values(by=metrica_col, ascending=True)
-            )
-            fig_pub = px.bar(
-                pub_agg,
-                x=metrica_col,
-                y="Publisher",
-                orientation="h",
-                text_auto=".2f",
-                color=metrica_col,
-                color_continuous_scale="plasma",
-                title=f"Top 10 Publishers por Promedio de {metrica_label}",
-            )
-            st.plotly_chart(fig_pub, use_container_width=True)
-
-        temporal_data = (
-            df_filtrado.groupby("Year")
-            .agg(
-                Promedio_Metrica=(metrica_col, "mean"),
-                Volumen_Lanzamientos=(metrica_col, "count"),
-            )
-            .reset_index()
-            .sort_values(by="Year")
-        )
-
-        fig_temp = make_subplots(specs=[[{"secondary_y": True}]])
-        fig_temp.add_trace(
-            go.Scatter(
-                x=temporal_data["Year"],
-                y=temporal_data["Promedio_Metrica"],
-                name=f"Promedio {metrica_label} (M)",
-                mode="lines+markers",
-                line=dict(color="#1f77b4", width=2),
-            ),
-            secondary_y=False,
-        )
-        fig_temp.add_trace(
-            go.Scatter(
-                x=temporal_data["Year"],
-                y=temporal_data["Volumen_Lanzamientos"],
-                name="Cantidad de Lanzamientos",
-                mode="lines+markers",
-                line=dict(color="#ff7f0e", dash="dash"),
-            ),
-            secondary_y=True,
-        )
-        fig_temp.update_layout(title_text=f"Evolución Temporal: Promedio de {metrica_label} vs. Lanzamientos")
-        fig_temp.update_xaxes(title_text="Año")
-        fig_temp.update_yaxes(title_text=f"Promedio {metrica_label} (M)", secondary_y=False)
-        fig_temp.update_yaxes(title_text="Cantidad de Lanzamientos", secondary_y=True)
-        st.plotly_chart(fig_temp, use_container_width=True)
-
-
-# ==============================================================================
-# PESTAÑA 2: MAPA POR REGIÓN
-# ==============================================================================
-with tab_mapa:
-    st.subheader("Distribución Geográfica por Región")
-
-    cols_reg = [c for c in ["NA_Sales", "EU_Sales", "JP_Sales", "Other_Sales"] if c in df_filtrado.columns]
-
-    if cols_reg:
-        region_paises = [
-            {"Region": "NA_Sales", "Región": "Norteamérica", "iso_alpha": "USA", "País": "Estados Unidos", "Ventas (M)": float(df_filtrado["NA_Sales"].sum())},
-            {"Region": "NA_Sales", "Región": "Norteamérica", "iso_alpha": "CAN", "País": "Canadá", "Ventas (M)": float(df_filtrado["NA_Sales"].sum())},
-            {"Region": "EU_Sales", "Región": "Europa", "iso_alpha": "GBR", "País": "Reino Unido", "Ventas (M)": float(df_filtrado["EU_Sales"].sum())},
-            {"Region": "EU_Sales", "Región": "Europa", "iso_alpha": "DEU", "País": "Alemania", "Ventas (M)": float(df_filtrado["EU_Sales"].sum())},
-            {"Region": "EU_Sales", "Región": "Europa", "iso_alpha": "FRA", "País": "Francia", "Ventas (M)": float(df_filtrado["EU_Sales"].sum())},
-            {"Region": "JP_Sales", "Región": "Japón", "iso_alpha": "JPN", "País": "Japón", "Ventas (M)": float(df_filtrado["JP_Sales"].sum())},
-        ]
-        df_mapa = pd.DataFrame(region_paises)
-        fig_mapa = px.choropleth(
-            df_mapa,
-            locations="iso_alpha",
-            color="Ventas (M)",
-            hover_name="País",
-            hover_data={"Región": True, "Ventas (M)": ":.2f", "iso_alpha": False},
-            color_continuous_scale="blues",
-            title="Ventas Acumuladas por Región (Millones de copias)",
-        )
-        st.plotly_chart(fig_mapa, use_container_width=True)
-
-        df_reg_resumen = pd.DataFrame([
-            {"Región": c.replace("_Sales", ""), "Ventas Totales (M)": round(float(df_filtrado[c].sum()), 2)}
-            for c in cols_reg
-        ])
-        st.dataframe(df_reg_resumen, use_container_width=True, hide_index=True)
+# =============================================================================
+# PESTAÑA: REGIONES
+# =============================================================================
+with tab_reg:
+    st.subheader("Ventas por región")
+    cols_reg = [c for c in REGIONES if c in df_f.columns]
+    if df_f.empty:
+        st.warning("No hay registros con los filtros seleccionados.")
+    elif cols_reg:
+        tot = pd.DataFrame({"Región": [REGIONES[c] for c in cols_reg],
+                            "Ventas (M)": [float(df_f[c].sum()) for c in cols_reg]})
+        r1, r2 = st.columns(2)
+        with r1:
+            st.plotly_chart(px.bar(tot, x="Región", y="Ventas (M)", text_auto=".1f", color="Región",
+                                   title="Ventas acumuladas por región (M)"))
+        with r2:
+            g = df_f.groupby("Genre")[cols_reg].sum()
+            share = (g.div(g.sum(axis=1), axis=0) * 100).reset_index().melt(
+                id_vars="Genre", var_name="Col", value_name="Porcentaje")
+            share["Región"] = share["Col"].map(REGIONES)
+            st.plotly_chart(px.bar(share, x="Genre", y="Porcentaje", color="Región",
+                                   title="¿De qué región viene la venta de cada género? (%)"))
+        st.dataframe(tot.round(2), hide_index=True)
     else:
-        st.info(
-            "El archivo cargado contiene `Global_Sales` "
-            f"(total filtrado: **{total_global:,.2f} M**), pero no incluye las columnas "
-            "`NA_Sales`, `EU_Sales`, `JP_Sales` ni `Other_Sales`."
-        )
-        top_plats = (
-            df_filtrado.groupby("Platform")["Global_Sales"]
-            .sum()
-            .reset_index()
-            .sort_values(by="Global_Sales", ascending=False)
-            .head(12)
-        )
-        fig_reg_alt = px.bar(
-            top_plats,
-            x="Platform",
-            y="Global_Sales",
-            text_auto=".2f",
-            title="Ventas Globales Acumuladas por Plataforma (Top 12)",
-        )
-        st.plotly_chart(fig_reg_alt, use_container_width=True)
+        st.info("El archivo cargado no trae ventas por región (NA, EU, JP, Other); se muestra el total por plataforma.")
+        top = df_f.groupby("Platform")["Global_Sales"].sum().reset_index().sort_values("Global_Sales", ascending=False).head(12)
+        st.plotly_chart(px.bar(top, x="Platform", y="Global_Sales", text_auto=".1f",
+                               title="Ventas globales acumuladas por plataforma (Top 12)"))
 
-
-# ==============================================================================
-# PESTAÑA 3: TABLA Y EXPORTACIÓN
-# ==============================================================================
+# =============================================================================
+# PESTAÑA: TABLA
+# =============================================================================
 with tab_tabla:
-    st.subheader(f"Detalle de Videojuegos ({len(df_filtrado):,} registros)")
+    st.subheader(f"Detalle de videojuegos ({len(df_f):,} registros)")
+    st.download_button("⬇️ Descargar datos filtrados (CSV)", df_f.to_csv(index=False).encode("utf-8"),
+                       file_name="videojuegos_filtrados.csv", mime="text/csv")
+    st.dataframe(df_f, hide_index=True)
 
-    csv_export = df_filtrado.to_csv(index=False).encode("utf-8")
-    st.download_button(
-        label="⬇️ Descargar datos filtrados (CSV)",
-        data=csv_export,
-        file_name="videojuegos_filtrados.csv",
-        mime="text/csv",
+# =============================================================================
+# PESTAÑA: MODELO Y FACTORES
+# =============================================================================
+with tab_mod:
+    st.subheader("¿Qué predice el modelo y qué tan bien lo hace?")
+    st.markdown(
+        "**Entradas:** plataforma, año de lanzamiento, género y publisher.  \n"
+        "**Salida:** ventas globales *típicas* (mediana) en millones de copias, más un rango probable (80 %).  \n"
+        "El modelo se evaluó con "
+        f"**{M['n_test']:,} juegos que nunca vio** (20 % reservado) y se compara contra un baseline muy simple: "
+        f"decir siempre 'este juego venderá {M['mediana_train']:.2f} M' (la mediana de todos los juegos)."
     )
 
-    st.dataframe(df_filtrado, use_container_width=True, hide_index=True)
+    m1, m2, m3 = st.columns(3)
+    m1.metric("Error medio (MAE) del modelo", f"{M['mae_modelo']:.3f} M",
+              delta=f"{M['mae_modelo'] - M['mae_base']:+.3f} M vs baseline", delta_color="inverse",
+              help="En promedio, cuántos millones de copias se equivoca. Menor es mejor.")
+    m2.metric("¿Ordena bien los juegos? (Spearman)", f"{M['spearman']:.2f}",
+              help="Mide si el modelo ordena los juegos de menos a más vendido. 1 = orden perfecto, 0 = al azar. "
+                   "El baseline (siempre la mediana) no ordena nada: 0.")
+    m3.metric("Cobertura del rango 80 %", f"{M['cobertura'] * 100:.0f} %",
+              help="Porcentaje de juegos reales de la prueba que cayeron dentro del rango. Ideal: cerca de 80 %.")
 
+    mejora = (1 - M["mae_modelo"] / M["mae_base"]) * 100
+    if M["mae_modelo"] < M["mae_base"]:
+        st.success(f"El modelo reduce el error en {mejora:.1f} % frente a predecir siempre la mediana.")
+    else:
+        st.warning("El modelo NO supera al baseline en error medio. Úsalo solo para comparar perfiles, "
+                   "no para estimar cifras.")
+    st.info("Lectura honesta: plataforma, año, género y publisher explican solo una parte pequeña de las ventas. "
+            "Calidad del juego, marketing y franquicia no están en los datos, por eso el modelo sirve para "
+            "**estimar un nivel típico y comparar perfiles**, no para anticipar éxitos individuales.")
 
-# ==============================================================================
-# PESTAÑA 4: SIMULADOR Y PREDICCIÓN
-# ==============================================================================
-with tab_pred:
-    st.subheader("Simulador de Ventas Globales (`Global_Sales`)")
-    st.write("Prueba la predicción con tus propios parámetros o con los casos de uso.")
+    p1, p2 = st.columns(2)
+    with p1:
+        t = art["test"]
+        t = t.sample(min(3000, len(t)), random_state=1)
+        fig = px.scatter(t, x="Real", y="Pred", log_x=True, log_y=True, opacity=0.35,
+                         hover_data=[c for c in ["Name", "Platform", "Year"] if c in t.columns],
+                         title="Real vs. predicho (juegos no vistos, escala log)",
+                         labels={"Real": "Ventas reales (M)", "Pred": "Ventas estimadas (M)"})
+        lim = [float(min(t["Real"].min(), t["Pred"].min())), float(max(t["Real"].max(), t["Pred"].max()))]
+        fig.add_trace(go.Scatter(x=lim, y=lim, mode="lines", name="Predicción perfecta", line=dict(dash="dash")))
+        st.plotly_chart(fig)
+        st.caption("Los éxitos grandes quedan por debajo de la línea: el modelo no anticipa los blockbusters.")
+    with p2:
+        fig = px.bar(art["importancia"], x="Peso relativo (%)", y="Variable", orientation="h",
+                     text_auto=".1f", title="¿Qué factores pesan más? (importancia por permutación)")
+        st.plotly_chart(fig)
+        st.caption("Mide cuánto empeora el error al desordenar cada variable en juegos no vistos. "
+                   "Año y edad de la plataforma están relacionados, así que comparten peso.")
 
-    col_b1, col_b2, col_b3, col_b4 = st.columns(4)
-
-    if "sel_plat" not in st.session_state:
-        st.session_state.sel_plat = "PS4" if "PS4" in todas_plataformas else todas_plataformas[0]
-        st.session_state.sel_anio = 2024
-        st.session_state.sel_gen = "Action" if "Action" in todos_generos else todos_generos[0]
-        st.session_state.sel_pub = "Nintendo" if "Nintendo" in todos_publishers else todos_publishers[0]
-        st.session_state.nota_caso = "Caso 1: Nuevo lanzamiento de Acción de Nintendo en PS4 (2024)."
-
-    if col_b1.button("1. Nintendo en PS4 (2024)", use_container_width=True):
-        st.session_state.sel_plat = "PS4"
-        st.session_state.sel_anio = 2024
-        st.session_state.sel_gen = "Action"
-        st.session_state.sel_pub = "Nintendo"
-        st.session_state.nota_caso = "Caso 1: Nuevo lanzamiento de Acción de Nintendo en PS4 (2024)."
-
-    if col_b2.button("2. GTA V en X360 (2013)", use_container_width=True):
-        st.session_state.sel_plat = "X360"
-        st.session_state.sel_anio = 2013
-        st.session_state.sel_gen = "Action"
-        st.session_state.sel_pub = "Take-Two Interactive"
-        st.session_state.nota_caso = "Caso 3 (Real): Grand Theft Auto V en X360 (2013) registró 16.38M en el dataset."
-
-    if col_b3.button("3. Nintendo Strategy PC", use_container_width=True):
-        st.session_state.sel_plat = "PC"
-        st.session_state.sel_anio = 2015
-        st.session_state.sel_gen = "Strategy"
-        st.session_state.sel_pub = "Nintendo"
-        st.session_state.nota_caso = "Caso 4A: Publisher con alto promedio en plataforma y género menos común."
-
-    if col_b4.button("4. Take-Two Adventure PSP", use_container_width=True):
-        st.session_state.sel_plat = "PSP"
-        st.session_state.sel_anio = 2011
-        st.session_state.sel_gen = "Adventure"
-        st.session_state.sel_pub = "Take-Two Interactive"
-        st.session_state.nota_caso = "Caso 4B: Take-Two Interactive en plataforma y género de menor volumen."
-
-    st.info(st.session_state.nota_caso)
-
-    col_in1, col_in2 = st.columns([1, 1.3])
-
-    with col_in1:
-        plataforma_pred = st.selectbox(
-            "Plataforma (`Platform`)",
-            todas_plataformas,
-            index=todas_plataformas.index(st.session_state.sel_plat) if st.session_state.sel_plat in todas_plataformas else 0,
-            key="pred_plat",
-        )
-        genero_pred = st.selectbox(
-            "Género (`Genre`)",
-            todos_generos,
-            index=todos_generos.index(st.session_state.sel_gen) if st.session_state.sel_gen in todos_generos else 0,
-            key="pred_gen",
-        )
-        publisher_pred = st.selectbox(
-            "Distribuidor (`Publisher`)",
-            todos_publishers,
-            index=todos_publishers.index(st.session_state.sel_pub) if st.session_state.sel_pub in todos_publishers else 0,
-            key="pred_pub",
-        )
-        anio_pred = st.slider(
-            "Año de lanzamiento (`Year`)",
-            min_value=1980,
-            max_value=2026,
-            value=st.session_state.sel_anio,
-            key="pred_anio",
+    with st.expander("Cómo se construyó (para la presentación)"):
+        st.markdown(
+            "- **División 80/20** antes de crear variables, para no filtrar información del conjunto de prueba.\n"
+            "- **Historial del publisher**: promedio de ventas (escala log) calculado solo con datos de entrenamiento, "
+            "con validación cruzada interna y suavizado para publishers con pocos juegos.\n"
+            "- **Variables**: año, plataforma, género, historial del publisher, nº de juegos del publisher/plataforma/género "
+            "y edad de la plataforma al lanzar el juego.\n"
+            "- **Modelo**: tres Gradient Boosting de cuantiles (10 %, 50 %, 90 %) con `max_depth=3` y "
+            "`min_samples_leaf=20` para que no memorice juegos individuales.\n"
+            "- **Por qué la mediana y un rango**: las ventas están muy sesgadas; el promedio lo dominan unos pocos éxitos."
         )
 
-    res = predecir_juego(plataforma_pred, anio_pred, genero_pred, publisher_pred, art)
+# =============================================================================
+# PESTAÑA: SIMULADOR
+# =============================================================================
+with tab_sim:
+    st.subheader("Simulador de ventas globales (`Global_Sales`)")
+    st.write("Elige un perfil de juego. El modelo estima sus ventas **típicas** y un rango probable, "
+             "y lo compara con juegos reales parecidos.")
 
-    with col_in2:
-        st.markdown("### 🔮 Resultado de la Predicción")
-        st.metric(
-            label="Ventas Globales Estimadas (`Global_Sales`)",
-            value=f"{res['prediccion']:.3f} Millones de unidades",
-            delta=f"{res['prediccion'] - art['global_mean']:+.3f} M vs promedio global ({art['global_mean']:.2f} M)",
-        )
+    ci, co = st.columns([1, 1.5])
+    with ci:
+        plat = st.selectbox("Plataforma (`Platform`)", todas_plataformas, index=indice(todas_plataformas, "PS3"), key="sim_plat")
+        gen = st.selectbox("Género (`Genre`)", todos_generos, index=indice(todos_generos, "Action"), key="sim_gen")
+        pub = st.selectbox("Publisher (`Publisher`)", publishers_por_frecuencia,
+                           index=indice(publishers_por_frecuencia, "Electronic Arts"), key="sim_pub",
+                           help="Ordenados de mayor a menor número de juegos en el dataset.")
+        anio = st.slider("Año de lanzamiento (`Year`)", y_min, y_max, value=min(max(2010, y_min), y_max), key="sim_anio")
 
-        f1, f2 = st.columns(2)
-        f1.metric("`Publisher_Sales_Mean`", f"{res['pub_sales']:.2f} M")
-        f1.metric("`Platform_Popularity`", f"{res['plat_pop']:,} juegos")
-        f2.metric("`Genre_Popularity`", f"{res['gen_pop']:,} juegos")
-        f2.metric("`Years_Since_1980`", f"{res['years_since']} años")
+    res = predecir_juego(art, plat, anio, gen, pub)
+    a_p, b_p = art["rango_plat"].get(plat, (y_min, y_max))
 
-        coincidencias = df[
-            (df["Platform"] == plataforma_pred) &
-            (df["Year"] == anio_pred) &
-            (df["Genre"] == genero_pred) &
-            (df["Publisher"] == publisher_pred)
-        ]
-        if not coincidencias.empty:
-            st.markdown("**Registros reales con esta combinación en el dataset:**")
-            st.dataframe(
-                coincidencias.sort_values(by="Global_Sales", ascending=False).head(5),
-                use_container_width=True,
-                hide_index=True,
-            )
+    with co:
+        r1, r2 = st.columns(2)
+        r1.metric("Ventas típicas estimadas", f"{res['me']:.2f} M",
+                  delta=f"{res['me'] - M['mediana_train']:+.2f} M vs juego mediano ({M['mediana_train']:.2f} M)")
+        r2.metric("Rango probable (80 %)", f"{res['lo']:.2f} – {res['hi']:.2f} M")
+        st.caption("Cómo leerlo: juegos con este perfil suelen vender cerca de la estimación, pero el rango es amplio "
+                   f"porque el modelo no conoce la calidad ni el marketing. En juegos no vistos, el rango acertó "
+                   f"{M['cobertura'] * 100:.0f} % de las veces.")
+        if not (a_p - 1 <= anio <= b_p + 1):
+            st.warning(f"{plat} solo tiene juegos entre {a_p} y {b_p} en el dataset. "
+                       "Esta combinación no existió en la realidad; la estimación no es confiable.")
+        if res["pub_n"] < 5:
+            st.warning(f"'{pub}' tiene solo {res['pub_n']} juegos en el entrenamiento; la estimación se apoya "
+                       "sobre todo en el promedio general.")
+
+        nivel, sub = juegos_similares(df, plat, gen, pub, anio)
+        st.markdown(f"**Juegos reales parecidos** ({nivel}): {len(sub)} juegos")
+        if len(sub):
+            q = sub["Global_Sales"].quantile([0.25, 0.5, 0.75])
+            st.write(f"Mediana real: **{q[0.5]:.2f} M** · Rango típico (percentil 25–75): {q[0.25]:.2f} – {q[0.75]:.2f} M")
+            st.dataframe(tabla_juegos(sub), hide_index=True)
+        else:
+            st.info("No hay juegos reales con esta combinación en el dataset.")
 
     st.divider()
-    st.subheader("📈 Escenarios What-If: Plataforma y Año")
-    col_w1, col_w2 = st.columns(2)
+    st.subheader("📈 Escenarios What-If (solo combinaciones posibles)")
+    st.caption("Se cambia una sola variable y se mantiene el resto. Muestra lo que el modelo aprendió de los datos, "
+               "no una relación de causa y efecto.")
+    w1, w2 = st.columns(2)
+    with w1:
+        activas = plataformas_activas(art, anio)
+        if plat not in activas and a_p <= anio <= b_p:
+            activas.append(plat)
+        if activas:
+            lo_, me_, hi_ = predecir_lote(art, pd.DataFrame({"Platform": activas, "Year": anio, "Genre": gen, "Publisher": pub}))
+            fig = go.Figure(go.Bar(
+                x=activas, y=me_, text=[f"{v:.2f}" for v in me_], textposition="outside",
+                error_y=dict(type="data", symmetric=False, array=hi_ - me_, arrayminus=me_ - lo_)))
+            fig.update_layout(title=f"Por plataforma activa en {anio} ({gen}, {pub})", yaxis_title="Ventas típicas (M)")
+            st.plotly_chart(fig)
+            st.caption("Las barras son la estimación; las líneas, el rango 80 %.")
+        else:
+            st.info(f"Ninguna plataforma con suficientes juegos estaba activa en {anio}.")
+    with w2:
+        anios = list(range(a_p, b_p + 1))
+        lo_, me_, hi_ = predecir_lote(art, pd.DataFrame({"Platform": plat, "Year": anios, "Genre": gen, "Publisher": pub}))
+        fig = go.Figure()
+        fig.add_trace(go.Scatter(x=anios, y=hi_, mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip"))
+        fig.add_trace(go.Scatter(x=anios, y=lo_, mode="lines", line=dict(width=0), fill="tonexty",
+                                 fillcolor="rgba(31,119,180,0.2)", name="Rango 80 %"))
+        fig.add_trace(go.Scatter(x=anios, y=me_, mode="lines+markers", name="Estimación"))
+        fig.update_layout(title=f"Por año, durante la vida de {plat} ({gen}, {pub})", yaxis_title="Ventas típicas (M)")
+        st.plotly_chart(fig)
 
-    with col_w1:
-        plats_comp = [p for p in ["PS4", "Wii", "PC", "X360", "DS", "PS2"] if p in todas_plataformas]
-        if plataforma_pred not in plats_comp:
-            plats_comp.insert(0, plataforma_pred)
-        df_comp_plat = pd.DataFrame([
-            {
-                "Plataforma": p,
-                "Ventas Predichas (M)": predecir_juego(p, anio_pred, genero_pred, publisher_pred, art)["prediccion"],
-            }
-            for p in plats_comp
-        ])
-        fig_plat = px.bar(
-            df_comp_plat,
-            x="Plataforma",
-            y="Ventas Predichas (M)",
-            text_auto=".3f",
-            color="Ventas Predichas (M)",
-            color_continuous_scale="viridis",
-            title=f"Variación por Plataforma ({anio_pred}, {genero_pred}, {publisher_pred})",
-        )
-        st.plotly_chart(fig_plat, use_container_width=True)
+# =============================================================================
+# PESTAÑA: CASOS DE USO
+# =============================================================================
+with tab_casos:
+    st.subheader("Tres casos de uso basados en datos reales")
 
-    with col_w2:
-        anios_comp = [1995, 2000, 2005, 2010, 2015, 2020, 2024]
-        df_comp_anio = pd.DataFrame([
-            {
-                "Año": y_val,
-                "Ventas Predichas (M)": predecir_juego(plataforma_pred, y_val, genero_pred, publisher_pred, art)["prediccion"],
-            }
-            for y_val in anios_comp
-        ])
-        fig_anio = px.line(
-            df_comp_anio,
-            x="Año",
-            y="Ventas Predichas (M)",
-            markers=True,
-            title=f"Variación por Año ({plataforma_pred}, {genero_pred}, {publisher_pred})",
-        )
-        fig_anio.update_traces(line=dict(width=3))
-        st.plotly_chart(fig_anio, use_container_width=True)
+    # ---------------- CASO 1 ----------------
+    with st.container(border=True):
+        st.markdown("### Caso 1 · Planeación de un lanzamiento realista")
+        pl1 = CASO_1["plataforma"] if CASO_1["plataforma"] in todas_plataformas else todas_plataformas[0]
+        ge1 = CASO_1["genero"] if CASO_1["genero"] in todos_generos else todos_generos[0]
+        pu1 = CASO_1["publisher"] if CASO_1["publisher"] in publishers_por_frecuencia else publishers_por_frecuencia[0]
+        an1 = CASO_1["anio"]
+        st.markdown(f"**Escenario:** {pu1} planea un juego de **{ge1}** para **{pl1}** en **{an1}**. "
+                    "¿Qué ventas debería esperar como punto de partida?")
+        st.markdown("**Qué se busca:** que la estimación sea *razonable frente a juegos reales parecidos* y entender "
+                    "que es un nivel típico con un rango, no una promesa.")
+        r = predecir_juego(art, pl1, an1, ge1, pu1)
+        nivel, sub = juegos_similares(df, pl1, ge1, pu1, an1)
+        c1a, c1b, c1c = st.columns(3)
+        c1a.metric("Estimación (mediana)", f"{r['me']:.2f} M")
+        c1b.metric("Rango probable 80 %", f"{r['lo']:.2f} – {r['hi']:.2f} M")
+        if len(sub):
+            med_real = float(sub["Global_Sales"].median())
+            c1c.metric("Mediana de juegos reales parecidos", f"{med_real:.2f} M", help=f"{len(sub)} juegos ({nivel})")
+            dentro = r["lo"] <= med_real <= r["hi"]
+            st.markdown(f"**Cómo explicarlo:** el modelo estima {r['me']:.2f} M y los juegos reales parecidos "
+                        f"({len(sub)}, {nivel}) tienen una mediana de {med_real:.2f} M, "
+                        f"{'dentro' if dentro else 'fuera'} del rango probable. "
+                        "Esa coincidencia (o diferencia) es lo que se comenta: el modelo resume lo que históricamente "
+                        "ha vendido ese perfil.")
+            st.dataframe(tabla_juegos(sub, 6), hide_index=True)
+        else:
+            st.info("No hay juegos reales parecidos en el dataset para comparar.")
 
-    st.divider()
-    st.subheader("🗓️ Proyección a Años Futuros")
-    st.caption(
-        "Proyección año a año para la combinación actual de Plataforma, Género y Distribuidor. "
-        "Nota: los modelos de árboles tienden a estabilizarse en años posteriores al rango histórico del dataset."
-    )
+    # ---------------- CASO 2 ----------------
+    with st.container(border=True):
+        st.markdown("### Caso 2 · ¿En qué plataforma conviene lanzarlo? (análisis de sensibilidad)")
+        an2 = CASO_2["anio"]
+        ge2 = CASO_2["genero"] if CASO_2["genero"] in todos_generos else todos_generos[0]
+        pu2 = CASO_2["publisher"] if CASO_2["publisher"] in publishers_por_frecuencia else publishers_por_frecuencia[0]
+        activas2 = set(plataformas_activas(art, an2))
+        plats2 = [p for p in CASO_2["plataformas"] if p in todas_plataformas and p in activas2]
+        st.markdown(f"**Escenario:** {pu2} tiene un juego de **{ge2}** para **{an2}** y duda entre plataformas que "
+                    "realmente estaban activas ese año.")
+        st.markdown("**Qué se busca:** cambiar **una sola variable** (la plataforma) y mantener las demás para ver "
+                    "cuánto pesa. No prueba causalidad: muestra lo que el modelo aprendió de los datos.")
+        if plats2:
+            lo2, me2, hi2 = predecir_lote(art, pd.DataFrame({"Platform": plats2, "Year": an2, "Genre": ge2, "Publisher": pu2}))
+            filas = []
+            for p, a, b, c in zip(plats2, lo2, me2, hi2):
+                v = df[(df["Platform"] == p) & (df["Genre"] == ge2) & df["Year"].between(an2 - 1, an2 + 1)]
+                vp = v[v["Publisher"] == pu2]
+                filas.append({
+                    "Plataforma": p, "Estimación (M)": round(b, 2), "Rango 80 % (M)": f"{a:.2f} – {c:.2f}",
+                    f"Juegos reales de {pu2} (n)": len(vp),
+                    f"Mediana real de {pu2} (M)": round(vp["Global_Sales"].median(), 2) if len(vp) else None,
+                    "Juegos reales del género, cualquier publisher (n)": len(v),
+                    "Mediana real del género (M)": round(v["Global_Sales"].median(), 2) if len(v) else None,
+                })
+            fig = go.Figure(go.Bar(x=plats2, y=me2, text=[f"{v:.2f}" for v in me2], textposition="outside",
+                                   error_y=dict(type="data", symmetric=False, array=hi2 - me2, arrayminus=me2 - lo2)))
+            fig.update_layout(title=f"Estimación por plataforma ({ge2}, {pu2}, {an2})", yaxis_title="Ventas típicas (M)")
+            st.plotly_chart(fig)
+            st.dataframe(pd.DataFrame(filas), hide_index=True)
+            mejor = plats2[int(np.argmax(me2))]
+            st.markdown(f"**Cómo explicarlo:** con el resto igual, el modelo asocia más ventas típicas a **{mejor}**. "
+                        "La tabla permite contrastar con juegos reales de esas plataformas (±1 año). "
+                        "Los rangos se traslapan mucho: la plataforma ayuda, pero no decide el éxito por sí sola.")
+        else:
+            st.info("Ninguna de las plataformas del caso estaba activa en ese año en tus datos. "
+                    "Edita `CASO_2` al inicio de app.py.")
 
-    col_f1, col_f2 = st.columns([1, 2])
+    # ---------------- CASO 3 ----------------
+    with st.container(border=True):
+        st.markdown("### Caso 3 · Validación a ciegas con juegos reales que el modelo nunca vio")
+        st.markdown("**Escenario:** se comparan la estimación y la venta real de juegos del 20 % reservado para prueba.")
+        st.markdown("**Qué se busca:** medir honestamente el desempeño: cuántos reales caen en el rango y dónde falla "
+                    "(los grandes éxitos).")
+        test = art["test"]
 
-    with col_f1:
-        rango_futuro = st.slider(
-            "Rango de años futuros a proyectar",
-            min_value=2025,
-            max_value=2035,
-            value=(2027, 2031),
-            key="rango_futuro_anios",
-        )
+        def tabla_ciega(t):
+            out = t[["Name", "Platform", "Year", "Genre", "Publisher", "Real", "Pred", "Lo", "Hi"]].copy()
+            out["¿Dentro del rango?"] = np.where((out["Real"] >= out["Lo"]) & (out["Real"] <= out["Hi"]), "Sí", "No")
+            out["Rango 80 % (M)"] = out["Lo"].round(2).astype(str) + " – " + out["Hi"].round(2).astype(str)
+            out = out.rename(columns={"Real": "Real (M)", "Pred": "Estimado (M)"})
+            out[["Real (M)", "Estimado (M)"]] = out[["Real (M)", "Estimado (M)"]].round(2)
+            return out.drop(columns=["Lo", "Hi"])
 
-    anios_futuros = list(range(rango_futuro[0], rango_futuro[1] + 1))
-    filas_futuras = []
-    for y_fut in anios_futuros:
-        pred_fut = predecir_juego(plataforma_pred, y_fut, genero_pred, publisher_pred, art)
-        filas_futuras.append({
-            "Año": y_fut,
-            "Years_Since_1980": y_fut - 1980,
-            "Ventas Globales Predichas (M)": round(pred_fut["prediccion"], 4),
-        })
+        muestra = test.sample(5, random_state=7)
+        st.markdown("**3A. Cinco juegos al azar del conjunto de prueba**")
+        st.dataframe(tabla_ciega(muestra), hide_index=True)
+        st.caption(f"Error medio en estos 5: {mean_absolute_error(muestra['Real'], muestra['Pred']):.2f} M.")
 
-    df_futuro = pd.DataFrame(filas_futuras)
+        top = test.nlargest(5, "Real")
+        st.markdown("**3B. Los 5 mayores éxitos del conjunto de prueba**")
+        st.dataframe(tabla_ciega(top), hide_index=True)
+        subestima = float((top["Real"] / top["Pred"].clip(lower=0.01)).median())
+        st.caption(f"En estos éxitos la venta real fue en mediana {subestima:.0f} veces la estimada: "
+                   "el modelo no anticipa blockbusters, y es una limitación a mencionar.")
 
-    with col_f2:
-        fig_futuro = px.line(
-            df_futuro,
-            x="Año",
-            y="Ventas Globales Predichas (M)",
-            markers=True,
-            title=f"Proyección Futura ({plataforma_pred} | {genero_pred} | {publisher_pred})",
-        )
-        fig_futuro.update_xaxes(dtick=1, tickformat="d")
-        st.plotly_chart(fig_futuro, use_container_width=True)
+        gta = df[df["Name"].astype(str).str.contains("Grand Theft Auto V", case=False, na=False)]
+        if len(gta):
+            lo_g, me_g, hi_g = predecir_lote(art, gta[["Platform", "Year", "Genre", "Publisher"]])
+            tg = pd.DataFrame({
+                "Juego": gta["Name"].values, "Plataforma": gta["Platform"].values,
+                "Real (M)": gta["Global_Sales"].round(2).values, "Estimado (M)": np.round(me_g, 2),
+                "Rango 80 % (M)": [f"{a:.2f} – {b:.2f}" for a, b in zip(lo_g, hi_g)],
+                "Conjunto": np.where(gta.index.isin(list(art["idx_test"])), "Prueba (no visto)", "Entrenamiento (visto)"),
+            })
+            st.markdown("**3C. ¿Y Grand Theft Auto V?**")
+            st.dataframe(tg, hide_index=True)
+            st.caption("Aun si el juego estuvo en el entrenamiento, el modelo (limitado a propósito para no memorizar) "
+                       "no llega a cifras de éxito extremo. Por eso GTA V NO sirve como prueba de 'qué tan bien predice': "
+                       "es un caso atípico.")
 
-    st.dataframe(df_futuro, use_container_width=True, hide_index=True)
+        st.markdown(f"**Cómo explicarlo:** en los {M['n_test']:,} juegos de prueba, el rango acertó "
+                    f"{M['cobertura'] * 100:.0f} % de las veces y el error medio fue {M['mae_modelo']:.2f} M "
+                    f"(baseline: {M['mae_base']:.2f} M). Funciona para ubicar el nivel típico, no para anticipar éxitos.")
