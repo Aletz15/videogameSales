@@ -224,6 +224,12 @@ def plataformas_activas(art, anio):
     )
 
 
+def filtrar_por_publisher(df, plataformas, pub, minimo=3):
+    """Deja solo las plataformas donde el publisher tiene al menos `minimo` juegos en el dataset."""
+    cuenta = df[df["Publisher"] == pub]["Platform"].value_counts()
+    return [p for p in plataformas if cuenta.get(p, 0) >= minimo]
+
+
 def indice(lista, deseado):
     return lista.index(deseado) if deseado in lista else 0
 
@@ -518,14 +524,21 @@ with tab_sim:
             st.info("No hay juegos con esta combinación en el dataset.")
 
     st.divider()
-    st.subheader("📈 Escenarios What-If (solo combinaciones posibles)")
+    st.subheader("📈 Escenarios What-If")
     st.caption("Se cambia una sola variable y se mantiene el resto. Muestra lo que el modelo aprendió de los datos, "
                "no una relación de causa y efecto.")
     w1, w2 = st.columns(2)
     with w1:
         activas = plataformas_activas(art, anio)
+        con_pub = filtrar_por_publisher(df, activas, pub)
+        if len(con_pub) >= 2:
+            activas = con_pub
+            st.caption(f"Solo plataformas activas en {anio} donde {pub} tiene al menos 3 juegos en el dataset.")
+        else:
+            st.warning(f"{pub} casi no tiene juegos en otras plataformas del dataset. Las barras son "
+                       "extrapolaciones del modelo, no escenarios que hayan ocurrido: tómalas con mucha cautela.")
         if plat not in activas and a_p <= anio <= b_p:
-            activas.append(plat)
+            activas = activas + [plat]
         if activas:
             lo_, me_, hi_ = predecir_lote(art, pd.DataFrame({"Platform": activas, "Year": anio, "Genre": gen, "Publisher": pub}))
             fig = go.Figure(go.Bar(
@@ -582,6 +595,9 @@ with tab_casos:
         pu2 = CASO_2["publisher"] if CASO_2["publisher"] in publishers_por_frecuencia else publishers_por_frecuencia[0]
         activas2 = set(plataformas_activas(art, an2))
         plats2 = [p for p in CASO_2["plataformas"] if p in todas_plataformas and p in activas2]
+        plats2_pub = filtrar_por_publisher(df, plats2, pu2)
+        if len(plats2_pub) >= 2:
+            plats2 = plats2_pub
         st.markdown("### Caso 2 · Cambio una sola cosa: la plataforma")
         st.markdown(f"**Pregunta:** {pu2} tiene un juego de **{ge2}** para **{an2}**. "
                     "¿Le conviene sacarlo en una plataforma o en otra?")
@@ -617,7 +633,11 @@ with tab_casos:
                     "género. ¿Qué combinación le conviene más?")
         conteo_pg = df.groupby(["Platform", "Genre"]).size()
         mediana_pg = df.groupby(["Platform", "Genre"])["Global_Sales"].median()
-        combos = [(p, g) for p in plataformas_activas(art, an3) for g in todos_generos
+        plats3 = plataformas_activas(art, an3)
+        plats3_pub = filtrar_por_publisher(df, plats3, pu3)
+        if len(plats3_pub) >= 2:
+            plats3 = plats3_pub
+        combos = [(p, g) for p in plats3 for g in todos_generos
                   if conteo_pg.get((p, g), 0) >= MIN_JUEGOS_COMBINACION]
         if combos:
             grid = pd.DataFrame(combos, columns=["Platform", "Genre"])
