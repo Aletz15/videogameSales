@@ -5,6 +5,7 @@
 #   juego a partir de su Plataforma, Año, Género y Publisher, y da un RANGO.
 #   Además pronostica la tendencia de ventas para los próximos años.
 # =============================================================================
+import datetime
 import os
 
 import numpy as np
@@ -30,8 +31,9 @@ MIN_JUEGOS_PLATAFORMA = 30
 # Pronóstico a futuro
 ANIOS_FUTURO = 5          # años a pronosticar por defecto
 VENTANA_TENDENCIA = 8     # años completos más recientes usados para la tendencia
-ANIOS_DESTACADOS = list(range(2026, 2031))   # años futuros que el simulador predice siempre
-ANIO_MAX_SIM = max(ANIOS_DESTACADOS)          # el simulador llega hasta 2030
+ANIO_ACTUAL = max(datetime.date.today().year, 2026)     # "hoy"
+ANIO_MAX_SIM = max(2030, ANIO_ACTUAL + 4)               # se pronostica hasta 2030 (o 4 años adelante)
+ANIOS_DESTACADOS = list(range(ANIO_ACTUAL, ANIO_MAX_SIM + 1))   # 2026–2030
 Z80 = 1.2816              # z para un intervalo del 80 %
 
 NOMBRES_VARS = {
@@ -767,10 +769,11 @@ with tab_sim:
 # PESTAÑA: FUTURO
 # =============================================================================
 with tab_fut:
-    st.subheader("🔭 Pronóstico de ventas para los próximos años")
-    st.caption(f"Se usan solo años completos (hasta {ULTIMO_COMPLETO}); los años posteriores del dataset "
-               "tienen muy pocos registros y bajarían el pronóstico artificialmente. "
-               "Respeta los filtros del sidebar (género, plataforma, publisher...).")
+    st.subheader(f"🔭 Pronóstico de ventas {ANIOS_DESTACADOS[0]}–{ANIOS_DESTACADOS[-1]}")
+    st.caption(f"Estamos en {ANIO_ACTUAL}. El dataset tiene datos completos solo hasta {ULTIMO_COMPLETO} "
+               "(los años siguientes traen muy pocos registros), así que la tendencia se calcula con los años "
+               f"completos y se extiende hasta {ANIOS_DESTACADOS[-1]}. Los años {ULTIMO_COMPLETO + 1}–{ANIO_ACTUAL - 1} "
+               "también son estimados porque el dataset no los cubre. Respeta los filtros del sidebar.")
     base_f = df_f[df_f["Year"] <= ULTIMO_COMPLETO]
     if base_f.empty:
         st.warning("No hay registros con los filtros seleccionados.")
@@ -782,25 +785,38 @@ with tab_fut:
         }
         f1, f2, f3 = st.columns([2, 1, 1])
         tipo = f1.radio("¿Qué quieres pronosticar?", list(opciones), key="fut_tipo")
-        horizonte = f2.slider("Años a pronosticar", 1, 10, ANIOS_FUTURO, key="fut_h")
+        hasta = f2.slider("Pronosticar hasta", ANIO_ACTUAL, ANIO_MAX_SIM, ANIO_MAX_SIM, key="fut_hasta")
         ventana = f3.slider("Años recientes para la tendencia", 4, 15, VENTANA_TENDENCIA, key="fut_v",
                             help="Pocos años = reacciona a lo reciente pero es inestable. Muchos = más estable.")
-        serie = base_f.groupby("Year")[metrica_col].agg(opciones[tipo])
-        pron = pronosticar(serie, horizonte, ventana)
+        serie = base_f.groupby("Year")[metrica_col].agg(opciones[tipo]).sort_index()
+        ult_anio = int(serie.index.max()) if len(serie) else ULTIMO_COMPLETO
+        pron = pronosticar(serie, hasta - ult_anio, ventana)
 
         if pron is None:
             st.info("Hay muy pocos años con datos para calcular una tendencia con estos filtros.")
         else:
-            serie = serie.sort_index()
-            ult_anio, ult_real = int(serie.index.max()), float(serie.iloc[-1])
+            ult_real = float(serie.iloc[-1])
             if ult_anio < ULTIMO_COMPLETO:
                 st.warning(f"Con estos filtros el último año con datos es {ult_anio}, así que el pronóstico "
                            f"empieza en {ult_anio + 1}.")
+            dest = pron[pron["Year"] >= ANIO_ACTUAL].reset_index(drop=True)
+
+            # --- Tarjetas: un pronóstico por año, de hoy a 2030 ---
+            st.markdown(f"#### {tipo} · pronóstico {ANIO_ACTUAL}–{hasta}")
+            cols_d = st.columns(len(dest))
+            for c, (_, fila) in zip(cols_d, dest.iterrows()):
+                c.metric(str(int(fila["Year"])), f"{fila['Pred']:,.2f}",
+                         help=f"Rango probable (80 %): {fila['Lo']:,.2f} – {fila['Hi']:,.2f}")
+                c.caption(f"{fila['Lo']:,.2f} – {fila['Hi']:,.2f}")
+            cambio = float(pron["Cambio anual (%)"].iloc[0])
+            st.caption(f"Debajo de cada cifra, el rango probable (80 %). Tendencia usada: **{cambio:+.1f} % por año** "
+                       f"(últimos {min(ventana, len(serie))} años completos, hasta {ult_anio}).")
+
+            # --- Gráfica ---
             enlace = pd.DataFrame({"Year": [ult_anio], "Pred": [ult_real], "Lo": [ult_real], "Hi": [ult_real]})
             pc = pd.concat([enlace, pron[["Year", "Pred", "Lo", "Hi"]]], ignore_index=True)
-
             fig = go.Figure()
-            fig.add_trace(go.Scatter(x=serie.index, y=serie.values, mode="lines+markers", name="Histórico"))
+            fig.add_trace(go.Scatter(x=serie.index, y=serie.values, mode="lines+markers", name="Histórico (dataset)"))
             fig.add_trace(go.Scatter(x=pc["Year"], y=pc["Hi"], mode="lines", line=dict(width=0),
                                      showlegend=False, hoverinfo="skip"))
             fig.add_trace(go.Scatter(x=pc["Year"], y=pc["Lo"], mode="lines", line=dict(width=0),
@@ -814,28 +830,37 @@ with tab_fut:
                                                    "<extra></extra>"))
             fig.add_vrect(x0=ult_anio - min(ventana, len(serie)) + 0.5, x1=ult_anio + 0.5,
                           fillcolor="gray", opacity=0.08, line_width=0, annotation_text="Años usados")
-            fig.update_layout(title=f"{tipo}: histórico y pronóstico", xaxis_title="Año")
+            fig.add_vrect(x0=ANIO_ACTUAL - 0.5, x1=hasta + 0.5, fillcolor="orange", opacity=0.10, line_width=0,
+                          annotation_text=f"{ANIO_ACTUAL}–{hasta}", annotation_position="top left")
+            fig.add_vline(x=ANIO_ACTUAL, line_dash="dot", annotation_text=f"Hoy ({ANIO_ACTUAL})",
+                          annotation_position="bottom right")
+            fig.update_layout(title=f"{tipo}: histórico y pronóstico hasta {hasta}", xaxis_title="Año")
             fig.update_xaxes(dtick=2, tickformat="d")
             st.plotly_chart(fig)
 
-            cambio = float(pron["Cambio anual (%)"].iloc[0])
-            k1f, k2f, k3f = st.columns(3)
-            k1f.metric("Tendencia anual", f"{cambio:+.1f} %",
-                       help="Cuánto sube o baja por año, en promedio, según los años usados.")
-            k2f.metric(f"Pronóstico {int(pron['Year'].iloc[0])}", f"{pron['Pred'].iloc[0]:,.2f}",
-                       delta=f"{pron['Pred'].iloc[0] - ult_real:+,.2f} vs {ult_anio}")
-            k3f.metric(f"Pronóstico {int(pron['Year'].iloc[-1])}", f"{pron['Pred'].iloc[-1]:,.2f}",
-                       help=f"Rango 80 %: {pron['Lo'].iloc[-1]:,.2f} – {pron['Hi'].iloc[-1]:,.2f}")
-
-            tabla_fut = pd.DataFrame({
-                "Año": pron["Year"],
-                "Pronóstico": pron["Pred"].round(2),
-                "Mínimo probable (80 %)": pron["Lo"].round(2),
-                "Máximo probable (80 %)": pron["Hi"].round(2),
-            })
-            st.dataframe(tabla_fut, hide_index=True)
-            st.download_button("⬇️ Descargar pronóstico (CSV)", tabla_fut.to_csv(index=False).encode("utf-8"),
-                               file_name="pronostico_ventas.csv", mime="text/csv")
+            # --- Tabla 2026–2030 + descarga ---
+            def _tabla(d):
+                return pd.DataFrame({
+                    "Año": d["Year"].astype(int),
+                    "Pronóstico": d["Pred"].round(2),
+                    "Mínimo probable (80 %)": d["Lo"].round(2),
+                    "Máximo probable (80 %)": d["Hi"].round(2),
+                })
+            k1f, k2f = st.columns([1.4, 1])
+            with k1f:
+                st.dataframe(_tabla(dest), hide_index=True)
+                st.download_button(f"⬇️ Descargar pronóstico {ANIO_ACTUAL}–{hasta} (CSV)",
+                                   _tabla(dest).to_csv(index=False).encode("utf-8"),
+                                   file_name=f"pronostico_{ANIO_ACTUAL}_{hasta}.csv", mime="text/csv")
+            with k2f:
+                p0, p1 = float(dest["Pred"].iloc[0]), float(dest["Pred"].iloc[-1])
+                st.metric(f"Cambio {ANIO_ACTUAL} → {hasta}", f"{(p1 / p0 - 1) * 100:+.1f} %" if p0 > 0 else "N/D")
+                st.metric(f"Último dato real ({ult_anio})", f"{ult_real:,.2f}")
+            gap = pron[pron["Year"] < ANIO_ACTUAL]
+            if len(gap):
+                with st.expander(f"Ver también los años estimados {int(gap['Year'].min())}–{int(gap['Year'].max())} "
+                                 "(sin datos en el dataset)"):
+                    st.dataframe(_tabla(gap), hide_index=True)
 
             bt = evaluar_pronostico(serie, k=3, ventana=ventana)
             if bt:
@@ -846,10 +871,10 @@ with tab_fut:
             else:
                 st.caption("No hay suficientes años para la prueba hacia atrás con estos filtros.")
 
-            st.info("Lectura honesta: es una extrapolación de la tendencia reciente del dataset, no un pronóstico "
-                    "del mercado real. No sabe de consolas nuevas (PS5, Switch...), ventas digitales ni juegos "
-                    "fuera del dataset. Cuanto más lejos el año, más se abre el rango: tómalo como un escenario "
-                    "de \"si todo sigue igual\".")
+            st.info(f"Lectura honesta: {ANIO_ACTUAL}–{hasta} está a {ANIO_ACTUAL - ult_anio}–{hasta - ult_anio} años del "
+                    "último dato completo, así que es una extrapolación de la tendencia del dataset, no un pronóstico "
+                    "del mercado real. El dataset no incluye PS5, Switch, ventas digitales ni juegos recientes. "
+                    "Tómalo como un escenario de \"si la tendencia continúa\".")
 
 # =============================================================================
 # PESTAÑA: CASOS DE USO
