@@ -30,6 +30,8 @@ MIN_JUEGOS_PLATAFORMA = 30
 # Pronóstico a futuro
 ANIOS_FUTURO = 5          # años a pronosticar por defecto
 VENTANA_TENDENCIA = 8     # años completos más recientes usados para la tendencia
+ANIOS_DESTACADOS = list(range(2026, 2031))   # años futuros que el simulador predice siempre
+ANIO_MAX_SIM = max(ANIOS_DESTACADOS)          # el simulador llega hasta 2030
 Z80 = 1.2816              # z para un intervalo del 80 %
 
 NOMBRES_VARS = {
@@ -288,12 +290,16 @@ def evaluar_pronostico(serie, k=3, ventana=VENTANA_TENDENCIA):
 
 
 def tasa_anual(serie, ventana=VENTANA_TENDENCIA):
-    """Cambio anual promedio (fracción) de una serie positiva, ajustando una recta a log(valor)."""
+    """Cambio anual promedio (fracción) de una serie positiva, ajustando una recta a log(valor).
+    Devuelve (tasa, error estándar de la pendiente) o None si hay muy pocos años."""
     s = serie[serie > 0].dropna().sort_index().tail(ventana)
     if len(s) < 4:
         return None
-    b, _ = np.polyfit(s.index.values.astype(float), np.log(s.values.astype(float)), 1)
-    return float(np.exp(b) - 1)
+    x, y = s.index.values.astype(float), np.log(s.values.astype(float))
+    b, a = np.polyfit(x, y, 1)
+    resid = y - (a + b * x)
+    se_b = np.sqrt((resid ** 2).sum() / (len(s) - 2)) / np.sqrt(((x - x.mean()) ** 2).sum())
+    return float(np.exp(b) - 1), float(se_b)
 
 
 @st.cache_data
@@ -303,9 +309,18 @@ def tendencia_perfil(genero, ventana=VENTANA_TENDENCIA):
     d = d[d["Year"] <= ultimo_anio_completo(d)]
     t = tasa_anual(d[d["Genre"] == genero].groupby("Year")["Global_Sales"].median(), ventana)
     if t is not None:
-        return t, f"los juegos de {genero}"
+        return t[0], t[1], f"los juegos de {genero}"
     t = tasa_anual(d.groupby("Year")["Global_Sales"].median(), ventana)
-    return (t, "todo el mercado") if t is not None else (0.0, "sin tendencia disponible")
+    return (t[0], t[1], "todo el mercado") if t is not None else (0.0, 0.0, "sin tendencia disponible")
+
+
+def proyectar(lo, me, hi, pasos, tasa, se_b):
+    """Lleva una estimación del último año completo `pasos` años al futuro.
+    La mediana se multiplica por la tendencia; el rango además se abre con la incertidumbre de la tendencia."""
+    pasos = np.asarray(pasos, dtype=float)
+    f = (1 + tasa) ** pasos
+    ens = np.exp(Z80 * se_b * pasos)
+    return lo * f / ens, me * f, hi * f * ens
 
 
 # =============================================================================
@@ -569,7 +584,7 @@ with tab_sim:
         pub = st.selectbox("Publisher (`Publisher`)", publishers_por_frecuencia,
                            index=indice(publishers_por_frecuencia, "Electronic Arts"), key="sim_pub",
                            help="Ordenados de mayor a menor número de juegos en el dataset.")
-        anio_max_sim = ULTIMO_COMPLETO + 10
+        anio_max_sim = max(ANIO_MAX_SIM, y_max)
         anio = st.slider("Año de lanzamiento (`Year`)", y_min, anio_max_sim,
                          value=min(max(2010, y_min), ULTIMO_COMPLETO), key="sim_anio",
                          help=f"Los años después de {ULTIMO_COMPLETO} son futuros: se proyectan con la tendencia.")
@@ -577,12 +592,12 @@ with tab_sim:
     es_futuro = anio > ULTIMO_COMPLETO
     anio_modelo = min(anio, ULTIMO_COMPLETO)          # el modelo de árboles no extrapola el año
     pasos = max(0, anio - ULTIMO_COMPLETO)
-    tasa, fuente_tend = tendencia_perfil(gen)
+    tasa, se_b, fuente_tend = tendencia_perfil(gen)
     factor = (1 + tasa) ** pasos
 
     res = predecir_juego(art, plat, anio_modelo, gen, pub)
     base_ult = res["me"]
-    res["lo"], res["me"], res["hi"] = res["lo"] * factor, res["me"] * factor, res["hi"] * factor
+    res["lo"], res["me"], res["hi"] = proyectar(res["lo"], res["me"], res["hi"], pasos, tasa, se_b)
     a_p, b_p = art["rango_plat"].get(plat, (y_min, y_max))
 
     with co:
@@ -622,15 +637,31 @@ with tab_sim:
     # --- Proyección del perfil a futuro ---------------------------------------
     st.divider()
     st.subheader("🔭 Proyección de este perfil a futuro")
-    h_sim = st.slider(f"Años a proyectar después de {ULTIMO_COMPLETO}", 1, 10,
-                      min(10, max(ANIOS_FUTURO, pasos)), key="sim_h")
+    hasta = st.slider("Proyectar hasta el año", ULTIMO_COMPLETO + 1, ANIO_MAX_SIM,
+                      value=ANIO_MAX_SIM, key="sim_hasta")
+    h_sim = hasta - ULTIMO_COMPLETO
     anios_hist = list(range(a_p, min(b_p, ULTIMO_COMPLETO) + 1))
-    anios_fut = list(range(ULTIMO_COMPLETO + 1, ULTIMO_COMPLETO + h_sim + 1))
+    anios_fut = list(range(ULTIMO_COMPLETO + 1, hasta + 1))
 
     lo_b, me_b, hi_b = predecir_lote(art, pd.DataFrame(
         {"Platform": [plat], "Year": [ULTIMO_COMPLETO], "Genre": [gen], "Publisher": [pub]}))
-    f_fut = (1 + tasa) ** np.arange(1, h_sim + 1)
-    lo_f, me_f, hi_f = lo_b[0] * f_fut, me_b[0] * f_fut, hi_b[0] * f_fut
+    lo_f, me_f, hi_f = proyectar(lo_b[0], me_b[0], hi_b[0], np.arange(1, h_sim + 1), tasa, se_b)
+
+    # --- Predicción destacada 2026–2030 ---
+    st.markdown(f"#### Predicción de `Global_Sales` {ANIOS_DESTACADOS[0]}–{ANIOS_DESTACADOS[-1]} "
+                f"para {gen} en {plat} por {pub}")
+    pasos_d = np.array(ANIOS_DESTACADOS) - ULTIMO_COMPLETO
+    lo_d, me_d, hi_d = proyectar(lo_b[0], me_b[0], hi_b[0], pasos_d, tasa, se_b)
+    cols_d = st.columns(len(ANIOS_DESTACADOS))
+    for c, a_, l_, m_, h_ in zip(cols_d, ANIOS_DESTACADOS, lo_d, me_d, hi_d):
+        c.metric(str(a_), f"{m_:.2f} M", help=f"Rango probable (80 %): {l_:.2f} – {h_:.2f} M")
+        c.caption(f"{l_:.2f} – {h_:.2f} M")
+    st.caption(f"Ventas globales típicas por juego, en millones de copias. Debajo de cada cifra, el rango probable "
+               f"(80 %). Son {pasos_d[0]}–{pasos_d[-1]} años después del último dato completo ({ULTIMO_COMPLETO}), "
+               "así que son escenarios de \"si la tendencia sigue igual\", no cifras seguras.")
+    if b_p < ULTIMO_COMPLETO:
+        st.warning(f"{plat} dejó de tener lanzamientos en {b_p}: en {ANIOS_DESTACADOS[0]}–{ANIOS_DESTACADOS[-1]} "
+                   "esta plataforma ya no existiría. Elige una plataforma reciente (por ejemplo PS4, XOne o PC).")
 
     fig = go.Figure()
     if anios_hist:
@@ -644,6 +675,10 @@ with tab_sim:
         fig.add_trace(go.Scatter(x=real.index, y=real.values, mode="markers", name=f"Mediana real ({plat}, {gen})",
                                  marker=dict(symbol="x", size=8),
                                  hovertemplate="<b>%{x}</b><br>Mediana real: %{y:.2f} millones<extra></extra>"))
+    if hasta >= ANIOS_DESTACADOS[0]:
+        fig.add_vrect(x0=ANIOS_DESTACADOS[0] - 0.5, x1=min(ANIOS_DESTACADOS[-1], hasta) + 0.5, fillcolor="orange",
+                      opacity=0.07, line_width=0, annotation_text=f"{ANIOS_DESTACADOS[0]}–{ANIOS_DESTACADOS[-1]}",
+                      annotation_position="top left")
     fig.add_trace(go.Scatter(x=anios_fut, y=hi_f, mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip"))
     fig.add_trace(go.Scatter(x=anios_fut, y=lo_f, mode="lines", line=dict(width=0), fill="tonexty",
                              fillcolor="rgba(255,127,14,0.2)", name="Rango 80 % proyectado", hoverinfo="skip"))
@@ -664,6 +699,7 @@ with tab_sim:
                   help=f"Cambio anual promedio de la venta mediana por juego en los últimos "
                        f"{VENTANA_TENDENCIA} años completos. Se puede ajustar en la pestaña 🔭 Futuro.")
         st.caption("La proyección = estimación del modelo en el último año completo × la tendencia, año tras año. "
+                   "El rango se abre cada año porque la tendencia misma es incierta. "
                    "Las X son la mediana real de los juegos de esta plataforma y género, para comparar.")
     with p_c2:
         tabla_sim = pd.DataFrame({
@@ -702,7 +738,7 @@ with tab_sim:
         if activas:
             lo_, me_, hi_ = predecir_lote(art, pd.DataFrame(
                 {"Platform": activas, "Year": anio_modelo, "Genre": gen, "Publisher": pub}))
-            lo_, me_, hi_ = lo_ * factor, me_ * factor, hi_ * factor
+            lo_, me_, hi_ = proyectar(lo_, me_, hi_, pasos, tasa, se_b)
             fig = go.Figure(go.Bar(
                 x=activas, y=me_, text=[f"{v:.2f}" for v in me_], textposition="outside",
                 customdata=np.column_stack([lo_, hi_]),
