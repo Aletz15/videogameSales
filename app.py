@@ -539,6 +539,9 @@ with tab_sim:
                        "extrapolaciones del modelo, no escenarios que hayan ocurrido: tómalas con mucha cautela.")
         if plat not in activas and a_p <= anio <= b_p:
             activas = activas + [plat]
+        if not (a_p <= anio <= b_p):
+            st.info(f"{plat} no aparece porque no tenía juegos en {anio} (solo tiene entre {a_p} y {b_p}). "
+                    "Mueve el año para verla.")
         if activas:
             lo_, me_, hi_ = predecir_lote(art, pd.DataFrame({"Platform": activas, "Year": anio, "Genre": gen, "Publisher": pub}))
             fig = go.Figure(go.Bar(
@@ -558,6 +561,7 @@ with tab_sim:
                                  fillcolor="rgba(31,119,180,0.2)", name="Rango 80 %"))
         fig.add_trace(go.Scatter(x=anios, y=me_, mode="lines+markers", name="Estimación"))
         fig.update_layout(title=f"Por año, durante la vida de {plat} ({gen}, {pub})", yaxis_title="Ventas típicas (M)")
+        fig.update_xaxes(dtick=1, tickformat="d")
         st.plotly_chart(fig)
 
 # =============================================================================
