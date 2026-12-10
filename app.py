@@ -546,6 +546,8 @@ with tab_sim:
             lo_, me_, hi_ = predecir_lote(art, pd.DataFrame({"Platform": activas, "Year": anio, "Genre": gen, "Publisher": pub}))
             fig = go.Figure(go.Bar(
                 x=activas, y=me_, text=[f"{v:.2f}" for v in me_], textposition="outside",
+                customdata=np.column_stack([lo_, hi_]),
+                hovertemplate="<b>%{x}</b><br>Estimación: %{y:.2f} millones<br>Rango probable (80 %): %{customdata[0]:.2f} a %{customdata[1]:.2f} millones<extra></extra>",
                 error_y=dict(type="data", symmetric=False, array=hi_ - me_, arrayminus=me_ - lo_)))
             fig.update_layout(title=f"Por plataforma activa en {anio} ({gen}, {pub})", yaxis_title="Ventas típicas (M)")
             st.plotly_chart(fig)
@@ -558,8 +560,10 @@ with tab_sim:
         fig = go.Figure()
         fig.add_trace(go.Scatter(x=anios, y=hi_, mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip"))
         fig.add_trace(go.Scatter(x=anios, y=lo_, mode="lines", line=dict(width=0), fill="tonexty",
-                                 fillcolor="rgba(31,119,180,0.2)", name="Rango 80 %"))
-        fig.add_trace(go.Scatter(x=anios, y=me_, mode="lines+markers", name="Estimación"))
+                                 fillcolor="rgba(31,119,180,0.2)", name="Rango 80 %", hoverinfo="skip"))
+        fig.add_trace(go.Scatter(x=anios, y=me_, mode="lines+markers", name="Estimación",
+                                 customdata=np.column_stack([lo_, hi_]),
+                                 hovertemplate="<b>Año %{x}</b><br>Estimación: %{y:.2f} millones<br>Rango probable (80 %): %{customdata[0]:.2f} a %{customdata[1]:.2f} millones<extra></extra>"))
         fig.update_layout(title=f"Por año, durante la vida de {plat} ({gen}, {pub})", yaxis_title="Ventas típicas (M)")
         fig.update_xaxes(dtick=1, tickformat="d")
         st.plotly_chart(fig)
@@ -619,6 +623,8 @@ with tab_casos:
                     "Mediana del género en el dataset (M)": round(v["Global_Sales"].median(), 2) if len(v) else None,
                 })
             fig = go.Figure(go.Bar(x=plats2, y=me2, text=[f"{v:.2f}" for v in me2], textposition="outside",
+                                   customdata=np.column_stack([lo2, hi2]),
+                                   hovertemplate="<b>%{x}</b><br>Estimación: %{y:.2f} millones<br>Rango probable (80 %): %{customdata[0]:.2f} a %{customdata[1]:.2f} millones<extra></extra>",
                                    error_y=dict(type="data", symmetric=False, array=hi2 - me2, arrayminus=me2 - lo2)))
             fig.update_layout(title=f"Estimación por plataforma ({ge2}, {pu2}, {an2})", yaxis_title="Ventas típicas (M)")
             st.plotly_chart(fig)
