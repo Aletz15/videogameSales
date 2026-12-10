@@ -1,10 +1,8 @@
 # =============================================================================
 # Dashboard de Ventas de Videojuegos + Modelo de predicción de Global_Sales
 # =============================================================================
-# Qué hace el modelo (en una frase):
 #   Estima las ventas globales TÍPICAS (mediana, en millones de copias) de un
 #   juego a partir de su Plataforma, Año, Género y Publisher, y da un RANGO
-#   probable (80 %). No adivina el éxito de un juego específico.
 # =============================================================================
 import os
 
