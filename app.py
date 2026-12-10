@@ -2,7 +2,8 @@
 # Dashboard de Ventas de Videojuegos + Modelo de predicción de Global_Sales
 # =============================================================================
 #   Estima las ventas globales TÍPICAS (mediana, en millones de copias) de un
-#   juego a partir de su Plataforma, Año, Género y Publisher, y da un RANGO
+#   juego a partir de su Plataforma, Año, Género y Publisher, y da un RANGO.
+#   Además pronostica la tendencia de ventas para los próximos años.
 # =============================================================================
 import os
 
@@ -25,6 +26,11 @@ REGIONES = {"NA_Sales": "Norteamérica", "EU_Sales": "Europa", "JP_Sales": "Jap�
 SEMILLA = 42
 SUAVIZADO = 10          # fuerza del suavizado del promedio por publisher
 MIN_JUEGOS_PLATAFORMA = 30
+
+# Pronóstico a futuro
+ANIOS_FUTURO = 5          # años a pronosticar por defecto
+VENTANA_TENDENCIA = 8     # años completos más recientes usados para la tendencia
+Z80 = 1.2816              # z para un intervalo del 80 %
 
 NOMBRES_VARS = {
     "Year": "Año de lanzamiento",
@@ -237,6 +243,50 @@ def tabla_juegos(sub, n=8):
     return sub.sort_values("Global_Sales", ascending=False)[cols].head(n)
 
 
+# --- Pronóstico a futuro -----------------------------------------------------
+def ultimo_anio_completo(df, frac=0.25):
+    """Último año con suficientes lanzamientos (los años finales del dataset vienen incompletos)."""
+    n = df.groupby("Year").size()
+    return int(n[n >= frac * n.max()].index.max())
+
+
+def pronosticar(serie, horizonte=ANIOS_FUTURO, ventana=VENTANA_TENDENCIA):
+    """Tendencia lineal sobre log(1 + valor) de los últimos `ventana` años, con rango 80 %."""
+    s = serie.dropna().sort_index().tail(ventana)
+    if len(s) < 3:
+        return None
+    x = s.index.values.astype(float)
+    y = np.log1p(s.values.astype(float))
+    b, a = np.polyfit(x, y, 1)                     # pendiente, intercepto
+    resid = y - (a + b * x)
+    sigma = np.sqrt((resid ** 2).sum() / (len(s) - 2))
+    xm, sxx = x.mean(), ((x - x.mean()) ** 2).sum()
+    fut = np.arange(int(x.max()) + 1, int(x.max()) + 1 + horizonte, dtype=float)
+    yhat = a + b * fut
+    se = sigma * np.sqrt(1 + 1 / len(s) + (fut - xm) ** 2 / sxx)   # crece al alejarse
+    return pd.DataFrame({
+        "Year": fut.astype(int),
+        "Pred": np.clip(np.expm1(yhat), 0, None),
+        "Lo": np.clip(np.expm1(yhat - Z80 * se), 0, None),
+        "Hi": np.clip(np.expm1(yhat + Z80 * se), 0, None),
+        "Cambio anual (%)": (np.exp(b) - 1) * 100,
+    })
+
+
+def evaluar_pronostico(serie, k=3, ventana=VENTANA_TENDENCIA):
+    """Prueba hacia atrás: se ocultan los últimos k años, se pronostican y se compara con lo real."""
+    s = serie.dropna().sort_index()
+    if len(s) < ventana + k or (s.iloc[-k:] <= 0).any():
+        return None
+    train, test = s.iloc[:-k], s.iloc[-k:]
+    p = pronosticar(train, k, ventana)
+    if p is None:
+        return None
+    err_modelo = np.mean(np.abs(p["Pred"].values - test.values) / test.values) * 100
+    err_naive = np.mean(np.abs(train.iloc[-1] - test.values) / test.values) * 100
+    return err_modelo, err_naive, int(test.index.min()), int(test.index.max())
+
+
 # =============================================================================
 # 4. EJECUCIÓN PRINCIPAL
 # =============================================================================
@@ -253,10 +303,11 @@ todas_plataformas = sorted(df["Platform"].unique().tolist())
 todos_generos = sorted(df["Genre"].unique().tolist())
 publishers_por_frecuencia = df["Publisher"].value_counts().index.tolist()
 y_min, y_max = int(df["Year"].min()), int(df["Year"].max())
+ULTIMO_COMPLETO = ultimo_anio_completo(df)
 
 # --- SIDEBAR -----------------------------------------------------------------
 st.sidebar.header("Filtros")
-st.sidebar.caption("Los filtros afectan a las pestañas de análisis. El modelo siempre usa todos los datos.")
+st.sidebar.caption("Los filtros afectan a las pestañas de análisis y al pronóstico. El modelo siempre usa todos los datos.")
 buscar_nombre = st.sidebar.text_input("Buscar juego por nombre", placeholder="Ej: Mario, Zelda, Call of Duty...")
 rango_anios = st.sidebar.slider("Rango de años", min_value=y_min, max_value=y_max, value=(y_min, y_max))
 plataformas_sel = st.sidebar.multiselect("Plataforma(s)", options=todas_plataformas, default=todas_plataformas)
@@ -295,9 +346,9 @@ k3.metric("Venta promedio por juego (M)", f"{df_f['Global_Sales'].mean():.2f}" i
 k4.metric("Venta mediana por juego (M)", f"{df_f['Global_Sales'].median():.2f}" if len(df_f) else "N/D",
           help="La mediana es el juego 'típico'. Es mucho menor que el promedio porque unos pocos éxitos enormes lo inflan.")
 
-tab_graf, tab_reg, tab_tabla, tab_mod, tab_sim, tab_casos = st.tabs([
+tab_graf, tab_reg, tab_tabla, tab_mod, tab_sim, tab_fut, tab_casos = st.tabs([
     "📊 Gráficas", "🌍 Regiones", "📋 Tabla y exportación",
-    "🧠 Modelo y factores", "🔮 Simulador", "✅ Casos de uso",
+    "🧠 Modelo y factores", "🔮 Simulador", "🔭 Futuro", "✅ Casos de uso",
 ])
 
 # =============================================================================
@@ -362,7 +413,7 @@ with tab_graf:
                          labels={"Total": "Millones de copias", "Year": "Año"})
             st.plotly_chart(fig)
             st.caption("Esta gráfica responde '¿qué año acumuló más ventas?'. "
-                       "Es descriptiva: muestra lo que pasó, no predice nada.")
+                       "Es descriptiva: muestra lo que pasó. Para el futuro, ve a la pestaña 🔭 Futuro.")
         with c6:
             fig = make_subplots(specs=[[{"secondary_y": True}]])
             fig.add_trace(go.Scatter(x=anual["Year"], y=anual["Promedio"], name="Promedio por juego (M)",
@@ -474,7 +525,9 @@ with tab_mod:
             "y edad de la plataforma al lanzar el juego.\n"
             "- **Modelo**: tres Gradient Boosting de cuantiles (10 %, 50 %, 90 %) con `max_depth=3` y "
             "`min_samples_leaf=20` para que no memorice juegos individuales.\n"
-            "- **Por qué la mediana y un rango**: las ventas están muy sesgadas; el promedio lo dominan unos pocos éxitos."
+            "- **Por qué la mediana y un rango**: las ventas están muy sesgadas; el promedio lo dominan unos pocos éxitos.\n"
+            f"- **Años futuros**: los árboles no extrapolan el año; después de {ULTIMO_COMPLETO} estiman como si fuera "
+            "el último año conocido. La tendencia futura se calcula aparte, en la pestaña 🔭 Futuro."
         )
 
 # =============================================================================
@@ -492,7 +545,10 @@ with tab_sim:
         pub = st.selectbox("Publisher (`Publisher`)", publishers_por_frecuencia,
                            index=indice(publishers_por_frecuencia, "Electronic Arts"), key="sim_pub",
                            help="Ordenados de mayor a menor número de juegos en el dataset.")
-        anio = st.slider("Año de lanzamiento (`Year`)", y_min, y_max, value=min(max(2010, y_min), y_max), key="sim_anio")
+        anio_max_sim = max(y_max, ULTIMO_COMPLETO + ANIOS_FUTURO)
+        anio = st.slider("Año de lanzamiento (`Year`)", y_min, anio_max_sim,
+                         value=min(max(2010, y_min), y_max), key="sim_anio",
+                         help=f"Los años después de {ULTIMO_COMPLETO} son futuros para el dataset.")
 
     res = predecir_juego(art, plat, anio, gen, pub)
     a_p, b_p = art["rango_plat"].get(plat, (y_min, y_max))
@@ -505,7 +561,11 @@ with tab_sim:
         st.caption("Cómo leerlo: juegos con este perfil suelen vender cerca de la estimación, pero el rango es amplio "
                    f"porque el modelo no conoce la calidad ni el marketing. En juegos no vistos, el rango acertó "
                    f"{M['cobertura'] * 100:.0f} % de las veces.")
-        if not (a_p - 1 <= anio <= b_p + 1):
+        if anio > ULTIMO_COMPLETO:
+            st.info(f"**{anio} es un año futuro.** El dataset llega completo hasta {ULTIMO_COMPLETO}. "
+                    "El modelo de árboles no extrapola el año: estima como si el juego saliera en el último "
+                    "año conocido. Para la tendencia del mercado, usa la pestaña 🔭 Futuro.")
+        elif not (a_p - 1 <= anio <= b_p + 1):
             st.warning(f"{plat} solo tiene juegos entre {a_p} y {b_p} en el dataset. "
                        "Esta combinación no existió en la realidad; la estimación no es confiable.")
         if res["pub_n"] < 5:
@@ -527,18 +587,22 @@ with tab_sim:
                "no una relación de causa y efecto.")
     w1, w2 = st.columns(2)
     with w1:
-        activas = plataformas_activas(art, anio)
+        anio_ref = min(anio, ULTIMO_COMPLETO)
+        activas = plataformas_activas(art, anio_ref)
+        if anio > ULTIMO_COMPLETO:
+            st.caption(f"Año futuro: se muestran las plataformas activas en {ULTIMO_COMPLETO}, "
+                       "el último año completo del dataset.")
         con_pub = filtrar_por_publisher(df, activas, pub)
         if len(con_pub) >= 2:
             activas = con_pub
-            st.caption(f"Solo plataformas activas en {anio} donde {pub} tiene al menos 3 juegos en el dataset.")
+            st.caption(f"Solo plataformas activas en {anio_ref} donde {pub} tiene al menos 3 juegos en el dataset.")
         else:
             st.warning(f"{pub} casi no tiene juegos en otras plataformas del dataset. Las barras son "
                        "extrapolaciones del modelo, no escenarios que hayan ocurrido: tómalas con mucha cautela.")
-        if plat not in activas and a_p <= anio <= b_p:
+        if plat not in activas and a_p <= anio_ref <= b_p:
             activas = activas + [plat]
-        if not (a_p <= anio <= b_p):
-            st.info(f"{plat} no aparece porque no tenía juegos en {anio} (solo tiene entre {a_p} y {b_p}). "
+        if not (a_p <= anio_ref <= b_p):
+            st.info(f"{plat} no aparece porque no tenía juegos en {anio_ref} (solo tiene entre {a_p} y {b_p}). "
                     "Mueve el año para verla.")
         if activas:
             lo_, me_, hi_ = predecir_lote(art, pd.DataFrame({"Platform": activas, "Year": anio, "Genre": gen, "Publisher": pub}))
@@ -547,13 +611,13 @@ with tab_sim:
                 customdata=np.column_stack([lo_, hi_]),
                 hovertemplate="<b>%{x}</b><br>Estimación: %{y:.2f} millones<br>Rango probable (80 %): %{customdata[0]:.2f} a %{customdata[1]:.2f} millones<extra></extra>",
                 error_y=dict(type="data", symmetric=False, array=hi_ - me_, arrayminus=me_ - lo_)))
-            fig.update_layout(title=f"Por plataforma activa en {anio} ({gen}, {pub})", yaxis_title="Ventas típicas (M)")
+            fig.update_layout(title=f"Por plataforma activa en {anio_ref} ({gen}, {pub})", yaxis_title="Ventas típicas (M)")
             st.plotly_chart(fig)
             st.caption("Las barras son la estimación; las líneas, el rango 80 %.")
         else:
-            st.info(f"Ninguna plataforma con suficientes juegos estaba activa en {anio}.")
+            st.info(f"Ninguna plataforma con suficientes juegos estaba activa en {anio_ref}.")
     with w2:
-        anios = list(range(a_p, b_p + 1))
+        anios = list(range(a_p, max(b_p, anio) + 1))
         lo_, me_, hi_ = predecir_lote(art, pd.DataFrame({"Platform": plat, "Year": anios, "Genre": gen, "Publisher": pub}))
         fig = go.Figure()
         fig.add_trace(go.Scatter(x=anios, y=hi_, mode="lines", line=dict(width=0), showlegend=False, hoverinfo="skip"))
@@ -564,7 +628,99 @@ with tab_sim:
                                  hovertemplate="<b>Año %{x}</b><br>Estimación: %{y:.2f} millones<br>Rango probable (80 %): %{customdata[0]:.2f} a %{customdata[1]:.2f} millones<extra></extra>"))
         fig.update_layout(title=f"Por año, durante la vida de {plat} ({gen}, {pub})", yaxis_title="Ventas típicas (M)")
         fig.update_xaxes(dtick=1, tickformat="d")
+        if anios[-1] > ULTIMO_COMPLETO:
+            fig.add_vline(x=ULTIMO_COMPLETO + 0.5, line_dash="dot", annotation_text="Futuro")
         st.plotly_chart(fig)
+        if anios[-1] > ULTIMO_COMPLETO:
+            st.caption("A la derecha de la línea punteada la curva se aplana: el modelo no extrapola el año.")
+
+# =============================================================================
+# PESTAÑA: FUTURO
+# =============================================================================
+with tab_fut:
+    st.subheader("🔭 Pronóstico de ventas para los próximos años")
+    st.caption(f"Se usan solo años completos (hasta {ULTIMO_COMPLETO}); los años posteriores del dataset "
+               "tienen muy pocos registros y bajarían el pronóstico artificialmente. "
+               "Respeta los filtros del sidebar (género, plataforma, publisher...).")
+    base_f = df_f[df_f["Year"] <= ULTIMO_COMPLETO]
+    if base_f.empty:
+        st.warning("No hay registros con los filtros seleccionados.")
+    else:
+        opciones = {
+            f"Ventas totales del año — {metrica_label}": "sum",
+            "Número de lanzamientos": "count",
+            f"Venta promedio por juego — {metrica_label}": "mean",
+        }
+        f1, f2, f3 = st.columns([2, 1, 1])
+        tipo = f1.radio("¿Qué quieres pronosticar?", list(opciones), key="fut_tipo")
+        horizonte = f2.slider("Años a pronosticar", 1, 10, ANIOS_FUTURO, key="fut_h")
+        ventana = f3.slider("Años recientes para la tendencia", 4, 15, VENTANA_TENDENCIA, key="fut_v",
+                            help="Pocos años = reacciona a lo reciente pero es inestable. Muchos = más estable.")
+        serie = base_f.groupby("Year")[metrica_col].agg(opciones[tipo])
+        pron = pronosticar(serie, horizonte, ventana)
+
+        if pron is None:
+            st.info("Hay muy pocos años con datos para calcular una tendencia con estos filtros.")
+        else:
+            serie = serie.sort_index()
+            ult_anio, ult_real = int(serie.index.max()), float(serie.iloc[-1])
+            if ult_anio < ULTIMO_COMPLETO:
+                st.warning(f"Con estos filtros el último año con datos es {ult_anio}, así que el pronóstico "
+                           f"empieza en {ult_anio + 1}.")
+            enlace = pd.DataFrame({"Year": [ult_anio], "Pred": [ult_real], "Lo": [ult_real], "Hi": [ult_real]})
+            pc = pd.concat([enlace, pron[["Year", "Pred", "Lo", "Hi"]]], ignore_index=True)
+
+            fig = go.Figure()
+            fig.add_trace(go.Scatter(x=serie.index, y=serie.values, mode="lines+markers", name="Histórico"))
+            fig.add_trace(go.Scatter(x=pc["Year"], y=pc["Hi"], mode="lines", line=dict(width=0),
+                                     showlegend=False, hoverinfo="skip"))
+            fig.add_trace(go.Scatter(x=pc["Year"], y=pc["Lo"], mode="lines", line=dict(width=0),
+                                     fill="tonexty", fillcolor="rgba(255,127,14,0.2)", name="Rango 80 %",
+                                     hoverinfo="skip"))
+            fig.add_trace(go.Scatter(x=pc["Year"], y=pc["Pred"], mode="lines+markers", name="Pronóstico",
+                                     line=dict(dash="dash"),
+                                     customdata=np.column_stack([pc["Lo"], pc["Hi"]]),
+                                     hovertemplate="<b>%{x}</b><br>Pronóstico: %{y:,.2f}"
+                                                   "<br>Rango 80 %: %{customdata[0]:,.2f} a %{customdata[1]:,.2f}"
+                                                   "<extra></extra>"))
+            fig.add_vrect(x0=ult_anio - min(ventana, len(serie)) + 0.5, x1=ult_anio + 0.5,
+                          fillcolor="gray", opacity=0.08, line_width=0, annotation_text="Años usados")
+            fig.update_layout(title=f"{tipo}: histórico y pronóstico", xaxis_title="Año")
+            fig.update_xaxes(dtick=2, tickformat="d")
+            st.plotly_chart(fig)
+
+            cambio = float(pron["Cambio anual (%)"].iloc[0])
+            k1f, k2f, k3f = st.columns(3)
+            k1f.metric("Tendencia anual", f"{cambio:+.1f} %",
+                       help="Cuánto sube o baja por año, en promedio, según los años usados.")
+            k2f.metric(f"Pronóstico {int(pron['Year'].iloc[0])}", f"{pron['Pred'].iloc[0]:,.2f}",
+                       delta=f"{pron['Pred'].iloc[0] - ult_real:+,.2f} vs {ult_anio}")
+            k3f.metric(f"Pronóstico {int(pron['Year'].iloc[-1])}", f"{pron['Pred'].iloc[-1]:,.2f}",
+                       help=f"Rango 80 %: {pron['Lo'].iloc[-1]:,.2f} – {pron['Hi'].iloc[-1]:,.2f}")
+
+            tabla_fut = pd.DataFrame({
+                "Año": pron["Year"],
+                "Pronóstico": pron["Pred"].round(2),
+                "Mínimo probable (80 %)": pron["Lo"].round(2),
+                "Máximo probable (80 %)": pron["Hi"].round(2),
+            })
+            st.dataframe(tabla_fut, hide_index=True)
+            st.download_button("⬇️ Descargar pronóstico (CSV)", tabla_fut.to_csv(index=False).encode("utf-8"),
+                               file_name="pronostico_ventas.csv", mime="text/csv")
+
+            bt = evaluar_pronostico(serie, k=3, ventana=ventana)
+            if bt:
+                e_m, e_n, a0, a1 = bt
+                msg = (f"**Prueba hacia atrás:** se ocultaron {a0}–{a1} y se pronosticaron con los años previos. "
+                       f"Error medio de la tendencia: **{e_m:.0f} %** · error de repetir el último año: **{e_n:.0f} %**.")
+                (st.success if e_m < e_n else st.warning)(msg)
+            else:
+                st.caption("No hay suficientes años para la prueba hacia atrás con estos filtros.")
+
+            st.info("Lectura honesta: es una extrapolación de la tendencia reciente del dataset, no un pronóstico "
+                    "del mercado real. No sabe de consolas nuevas (PS5, Switch...), ventas digitales ni juegos "
+                    "fuera del dataset. Cuanto más lejos el año, más se abre el rango: tómalo como un escenario "
+                    "de \"si todo sigue igual\".")
 
 # =============================================================================
 # PESTAÑA: CASOS DE USO
