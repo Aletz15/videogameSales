@@ -306,9 +306,15 @@ with tab_graf:
         d_pos = df_f[df_f[metrica_col] > 0]
         c1, c2 = st.columns(2)
         with c1:
-            fig = px.histogram(d_pos, x=metrica_col, nbins=35, log_x=True,
-                               title=f"Distribución de {metrica_label} (escala logarítmica)",
-                               labels={metrica_col: "Millones de copias (escala log)"})
+            # Histograma sobre log10(ventas): el histograma de Plotly con log_x sale vacío
+            logv = pd.DataFrame({"log_ventas": np.log10(d_pos[metrica_col])})
+            fig = px.histogram(logv, x="log_ventas", nbins=35,
+                               title=f"Distribución de {metrica_label} (escala logarítmica)")
+            t0, t1 = int(np.floor(logv["log_ventas"].min())), int(np.ceil(logv["log_ventas"].max()))
+            marcas = list(range(t0, t1 + 1))
+            fig.update_xaxes(tickvals=marcas, ticktext=[f"{10.0 ** t:g}" for t in marcas],
+                             title_text="Millones de copias (escala log)")
+            fig.update_yaxes(title_text="Número de juegos")
             st.plotly_chart(fig)
             st.caption("La mayoría de los juegos vende poco y unos pocos venden muchísimo. "
                        "Por eso se usa escala logarítmica y por eso el promedio engaña.")
