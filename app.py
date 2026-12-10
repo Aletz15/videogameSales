@@ -306,16 +306,25 @@ with tab_graf:
         d_pos = df_f[df_f[metrica_col] > 0]
         c1, c2 = st.columns(2)
         with c1:
-            # Histograma sobre log10(ventas): el histograma de Plotly con log_x sale vacío
-            logv = pd.DataFrame({"log_ventas": np.log10(d_pos[metrica_col])})
-            fig = px.histogram(logv, x="log_ventas", nbins=35,
-                               title=f"Distribución de {metrica_label} (escala logarítmica)")
-            t0, t1 = int(np.floor(logv["log_ventas"].min())), int(np.ceil(logv["log_ventas"].max()))
-            marcas = list(range(t0, t1 + 1))
-            fig.update_xaxes(tickvals=marcas, ticktext=[f"{10.0 ** t:g}" for t in marcas],
-                             title_text="Millones de copias (escala log)")
-            fig.update_yaxes(title_text="Número de juegos")
-            st.plotly_chart(fig)
+            # Histograma calculado sobre log10(ventas) (el de Plotly con log_x sale vacío)
+            if len(d_pos):
+                logv = np.log10(d_pos[metrica_col].values)
+                conteos, bordes = np.histogram(logv, bins=35)
+                centros, ancho = (bordes[:-1] + bordes[1:]) / 2, np.diff(bordes)
+                fig = go.Figure(go.Bar(
+                    x=centros, y=conteos, width=ancho,
+                    customdata=np.column_stack([10 ** bordes[:-1], 10 ** bordes[1:]]),
+                    hovertemplate="De %{customdata[0]:.2f} a %{customdata[1]:.2f} millones de copias"
+                                  "<br>%{y} juegos<extra></extra>",
+                ))
+                marcas = list(range(int(np.floor(logv.min())), int(np.ceil(logv.max())) + 1))
+                fig.update_xaxes(tickvals=marcas, ticktext=[f"{10.0 ** t:g}" for t in marcas],
+                                 title_text="Millones de copias (escala log)")
+                fig.update_yaxes(title_text="Número de juegos")
+                fig.update_layout(title=f"Distribución de {metrica_label} (escala logarítmica)", bargap=0.02)
+                st.plotly_chart(fig)
+            else:
+                st.info("No hay ventas mayores a cero para graficar con estos filtros.")
             st.caption("La mayoría de los juegos vende poco y unos pocos venden muchísimo. "
                        "Por eso se usa escala logarítmica y por eso el promedio engaña.")
         with c2:
